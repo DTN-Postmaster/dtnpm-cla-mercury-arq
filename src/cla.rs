@@ -3,7 +3,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tracing::{debug, info};
 
 use hardy_async::TaskPool;
@@ -16,13 +16,16 @@ use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 
 use crate::config::{Config, PeerEntry, is_valid_callsign, normalize_callsign};
-use crate::driver::{Driver, DriverCommand, MAX_MERCURY_FRAME, cla_address_to_callsign};
+use crate::driver::{
+    Driver, DriverCommand, MAX_MERCURY_FRAME, MercuryDriverSnapshot, cla_address_to_callsign,
+};
 use crate::error::{Error, Result};
 
 struct ClaInner {
     sink: Arc<dyn Sink>,
     tasks: Arc<TaskPool>,
     cmd_tx: mpsc::Sender<DriverCommand>,
+    telemetry_rx: watch::Receiver<MercuryDriverSnapshot>,
     _driver_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -152,10 +155,71 @@ impl MercuryCla {
             .map_err(|_| Error::DriverClosed)
     }
 
+    /// Immediately aborts any active call/session (`ABORT\rDISCONNECT\r`).
+    pub async fn abort(&self) -> Result<()> {
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard.as_ref().ok_or(Error::NotRegistered)?;
+            inner.cmd_tx.clone()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            cmd_tx
+                .send(DriverCommand::Abort { reply: reply_tx })
+                .await
+                .map_err(|_| Error::DriverClosed)?;
+            reply_rx.await.map_err(|_| Error::DriverClosed)?
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(Error::Timeout),
+        }
+    }
+
+    /// Sends a sanitized raw control command to the Mercury TNC.
+    pub async fn send_raw_command(&self, command: &str) -> Result<()> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(|c| c.is_control()) {
+            return Err(Error::Control("Invalid or unsafe raw command".into()));
+        }
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard.as_ref().ok_or(Error::NotRegistered)?;
+            inner.cmd_tx.clone()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(DriverCommand::SendRawCommand {
+                command: trimmed.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Error::DriverClosed)?;
+        match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(Error::DriverClosed),
+            Err(_) => Err(Error::Timeout),
+        }
+    }
+
+    /// Returns the latest telemetry snapshot from the Mercury driver.
+    pub async fn telemetry_snapshot(&self) -> MercuryDriverSnapshot {
+        let inner_guard = self.inner.read().await;
+        if let Some(ref inner) = *inner_guard {
+            inner.telemetry_rx.borrow().clone()
+        } else {
+            MercuryDriverSnapshot::default()
+        }
+    }
+
     /// Unregisters this CLA from the BPA and shuts down the background driver.
     pub async fn unregister(&self) {
-        let mut inner_guard = self.inner.write().await;
-        if let Some(inner) = inner_guard.take() {
+        let inner = {
+            let mut inner_guard = self.inner.write().await;
+            inner_guard.take()
+        };
+        if let Some(inner) = inner {
             inner.sink.unregister().await;
             let _ = inner.cmd_tx.send(DriverCommand::Shutdown).await;
             let _ = inner._driver_handle.await;
@@ -176,22 +240,33 @@ impl Cla for MercuryCla {
         let sink: Arc<dyn Sink> = sink.into();
         let tasks = Arc::new(TaskPool::new());
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (telemetry_tx, telemetry_rx) = watch::channel(MercuryDriverSnapshot::default());
 
-        let driver_handle = Driver::spawn(self.config.clone(), sink.clone(), tasks.clone(), cmd_rx);
+        let driver_handle = Driver::spawn(
+            self.config.clone(),
+            sink.clone(),
+            tasks.clone(),
+            cmd_rx,
+            telemetry_tx,
+        );
 
         let mut inner_guard = self.inner.write().await;
         *inner_guard = Some(ClaInner {
             sink,
             tasks,
             cmd_tx,
+            telemetry_rx,
             _driver_handle: driver_handle,
         });
     }
 
     async fn on_unregister(&self) {
         info!("unregistering Mercury ARQ CLA from BPA");
-        let mut inner_guard = self.inner.write().await;
-        if let Some(inner) = inner_guard.take() {
+        let inner = {
+            let mut inner_guard = self.inner.write().await;
+            inner_guard.take()
+        };
+        if let Some(inner) = inner {
             let _ = inner.cmd_tx.send(DriverCommand::Shutdown).await;
             let _ = inner._driver_handle.await;
             inner.tasks.shutdown().await;

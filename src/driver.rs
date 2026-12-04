@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, trace, warn};
 
@@ -45,6 +45,23 @@ pub fn cla_address_to_callsign(addr: &ClaAddress) -> Option<String> {
     }
 }
 
+/// Live telemetry snapshot exposed by the Mercury ARQ driver.
+#[derive(Debug, Clone, Default)]
+pub struct MercuryDriverSnapshot {
+    pub tnc_connected: bool,
+    pub connected_peer: Option<String>,
+    pub connecting_peer: Option<String>,
+    pub snr_db: Option<f32>,
+    pub ptt_tx: bool,
+    pub phy_rate_bps: Option<u32>,
+    pub buffer_bytes: Option<u32>,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub retries: u32,
+    pub last_error: Option<String>,
+    pub updated_at_ms: u64,
+}
+
 /// Commands sent to the background driver task.
 pub enum DriverCommand {
     /// Initiate an ARQ connection to the remote callsign.
@@ -55,6 +72,13 @@ pub enum DriverCommand {
     },
     /// Disconnect any active ARQ session.
     Disconnect { reply: oneshot::Sender<Result<()>> },
+    /// Immediately abort any active call/session (`ABORT\rDISCONNECT\r`).
+    Abort { reply: oneshot::Sender<Result<()>> },
+    /// Send a sanitized raw control command to the Mercury TNC.
+    SendRawCommand {
+        command: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
     /// Forward a bundle across the active data socket to a specific callsign.
     ForwardBundle {
         target_callsign: String,
@@ -94,6 +118,7 @@ pub struct Driver {
     tasks: Arc<TaskPool>,
     cmd_rx: mpsc::Receiver<DriverCommand>,
     peers: HashMap<String, NodeId>,
+    telemetry_tx: watch::Sender<MercuryDriverSnapshot>,
 }
 
 impl Driver {
@@ -102,9 +127,14 @@ impl Driver {
         sink: Arc<dyn Sink>,
         tasks: Arc<TaskPool>,
         cmd_rx: mpsc::Receiver<DriverCommand>,
+        telemetry_tx: watch::Sender<MercuryDriverSnapshot>,
     ) -> tokio::task::JoinHandle<()> {
         if let Err(e) = config.validate_callsign() {
             error!("Mercury CLA callsign validation failed: {e}");
+            let mut snap = telemetry_tx.borrow().clone();
+            snap.last_error = Some(e.to_string());
+            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+            let _ = telemetry_tx.send(snap);
             return tokio::spawn(async {});
         }
         config.my_callsign = normalize_callsign(&config.my_callsign);
@@ -133,6 +163,7 @@ impl Driver {
             tasks,
             cmd_rx,
             peers,
+            telemetry_tx,
         };
         tokio::spawn(driver.run())
     }
@@ -211,6 +242,12 @@ impl Driver {
                                 Some(DriverCommand::Disconnect { reply }) => {
                                     let _ = reply.send(Ok(()));
                                 }
+                                Some(DriverCommand::Abort { reply }) => {
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Some(DriverCommand::SendRawCommand { reply, .. }) => {
+                                    let _ = reply.send(Err(Error::Control("Mercury TNC offline".into())));
+                                }
                                 Some(DriverCommand::ForwardBundle { reply, .. }) => {
                                     let _ = reply.send(Err(Error::Control("Mercury TNC offline".into())));
                                 }
@@ -247,6 +284,12 @@ impl Driver {
                             Some(DriverCommand::Disconnect { reply }) => {
                                 let _ = reply.send(Ok(()));
                             }
+                            Some(DriverCommand::Abort { reply }) => {
+                                let _ = reply.send(Ok(()));
+                            }
+                            Some(DriverCommand::SendRawCommand { reply, .. }) => {
+                                let _ = reply.send(Err(Error::Control("Mercury TNC init failed".into())));
+                            }
                             Some(DriverCommand::ForwardBundle { reply, .. }) => {
                                 let _ = reply.send(Err(Error::Control("Mercury TNC init failed".into())));
                             }
@@ -263,6 +306,12 @@ impl Driver {
             }
 
             info!("connected and initialized Mercury TNC control and data interfaces");
+            {
+                let mut snap = self.telemetry_tx.borrow().clone();
+                snap.tnc_connected = true;
+                snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                let _ = self.telemetry_tx.send(snap);
+            }
 
             let (ctl_reader, mut ctl_writer) = ctl_stream.into_split();
             let (data_reader, mut data_writer) = data_stream.into_split();
@@ -441,6 +490,35 @@ impl Driver {
                                 }
                             }
 
+                            DriverCommand::Abort { reply } => {
+                                self.remove_active_session_peer(&session).await;
+                                let _ = ctl_writer.write_all(b"ABORT\rDISCONNECT\r").await;
+                                session = SessionState::Disconnected;
+                                if let Some(pending) = pending_connect_reply.take() {
+                                    let _ = pending.send(Err(Error::ConnectionFailed));
+                                }
+                                let mut snap = self.telemetry_tx.borrow().clone();
+                                snap.connected_peer = None;
+                                snap.connecting_peer = None;
+                                snap.ptt_tx = false;
+                                snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                                let _ = self.telemetry_tx.send(snap);
+                                let _ = reply.send(Ok(()));
+                            }
+
+                            DriverCommand::SendRawCommand { command, reply } => {
+                                let line = format!("{command}\r");
+                                match ctl_writer.write_all(line.as_bytes()).await {
+                                    Ok(()) => {
+                                        let _ = ctl_writer.flush().await;
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(Err(Error::Io(e)));
+                                    }
+                                }
+                            }
+
                             DriverCommand::ForwardBundle { target_callsign, data, reply } => {
                                 if data.len() > MAX_MERCURY_FRAME {
                                     let _ = reply.send(Err(Error::PayloadTooLarge {
@@ -460,6 +538,13 @@ impl Driver {
                                             continue;
                                         }
                                         *last_activity = Instant::now();
+                                        {
+                                            let mut snap = self.telemetry_tx.borrow().clone();
+                                            snap.tx_frames = snap.tx_frames.saturating_add(1);
+                                            snap.updated_at_ms =
+                                                dtnpm_core::cla_supervisor::now_epoch_ms();
+                                            let _ = self.telemetry_tx.send(snap);
+                                        }
                                         if data_tx_tx.send((data, reply)).await.is_err() {
                                             break 'session_loop;
                                         }
@@ -498,6 +583,15 @@ impl Driver {
             // Reset session state and withdraw any BPA peer registration before reconnecting
             self.remove_active_session_peer(&session).await;
             session = SessionState::Disconnected;
+            {
+                let mut snap = self.telemetry_tx.borrow().clone();
+                snap.tnc_connected = false;
+                snap.ptt_tx = false;
+                snap.connecting_peer = None;
+                snap.connected_peer = None;
+                snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                let _ = self.telemetry_tx.send(snap);
+            }
             let _ = &session;
             if let Some(reply) = pending_connect_reply.take() {
                 let _ = reply.send(Err(Error::ConnectionFailed));
@@ -640,11 +734,20 @@ impl Driver {
                 .await;
 
             *session = SessionState::Connected {
-                peer_callsign: peer,
+                peer_callsign: peer.clone(),
                 peer_node_id: peer_node,
                 connected_at: Instant::now(),
                 last_activity: Instant::now(),
             };
+
+            let mut snap = self.telemetry_tx.borrow().clone();
+            snap.tnc_connected = true;
+            snap.connected_peer = Some(peer);
+            snap.connecting_peer = None;
+            snap.phy_rate_bps = parts.get(3).and_then(|s| s.parse::<u32>().ok());
+            snap.last_error = None;
+            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+            let _ = self.telemetry_tx.send(snap);
 
             if let Some(reply) = pending_connect_reply.take() {
                 let _ = reply.send(Ok(()));
@@ -653,6 +756,13 @@ impl Driver {
             info!("Mercury ARQ DISCONNECTED");
             self.remove_active_session_peer(session).await;
             *session = SessionState::Disconnected;
+
+            let mut snap = self.telemetry_tx.borrow().clone();
+            snap.connected_peer = None;
+            snap.connecting_peer = None;
+            snap.ptt_tx = false;
+            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+            let _ = self.telemetry_tx.send(snap);
 
             if let Some(reply) = pending_connect_reply.take() {
                 let _ = reply.send(Err(Error::ConnectionFailed));
@@ -672,6 +782,33 @@ impl Driver {
                     "Mercury rejected disconnect command".into(),
                 )));
             }
+        } else if let Some(rest) = line
+            .strip_prefix("SNR ")
+            .or_else(|| line.strip_prefix("SN "))
+        {
+            if let Ok(snr) = rest.trim().parse::<f32>() {
+                let mut snap = self.telemetry_tx.borrow().clone();
+                snap.snr_db = Some(snr);
+                snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                let _ = self.telemetry_tx.send(snap);
+            }
+        } else if line.eq_ignore_ascii_case("PTT ON") {
+            let mut snap = self.telemetry_tx.borrow().clone();
+            snap.ptt_tx = true;
+            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+            let _ = self.telemetry_tx.send(snap);
+        } else if line.eq_ignore_ascii_case("PTT OFF") {
+            let mut snap = self.telemetry_tx.borrow().clone();
+            snap.ptt_tx = false;
+            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+            let _ = self.telemetry_tx.send(snap);
+        } else if let Some(rest) = line.strip_prefix("BUFFER ")
+            && let Ok(bytes) = rest.trim().parse::<u32>()
+        {
+            let mut snap = self.telemetry_tx.borrow().clone();
+            snap.buffer_bytes = Some(bytes);
+            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+            let _ = self.telemetry_tx.send(snap);
         }
     }
 }
@@ -714,6 +851,7 @@ mod tests {
 
     fn make_test_driver() -> Driver {
         let (_tx, rx) = mpsc::channel(8);
+        let (tel_tx, _tel_rx) = watch::channel(MercuryDriverSnapshot::default());
         let config = Config {
             my_callsign: "F4JXQ".into(),
             ..Default::default()
@@ -724,6 +862,7 @@ mod tests {
             tasks: Arc::new(TaskPool::new()),
             cmd_rx: rx,
             peers: HashMap::new(),
+            telemetry_tx: tel_tx,
         }
     }
 
