@@ -14,12 +14,12 @@ clas:
     control-addr: "127.0.0.1:8300"
     data-addr: "127.0.0.1:8301"
     bandwidth: 2300
-    connect-timeout: "30s"
-    grace-period: "15s"
-    idle-timeout: "45s"
+    connect-timeout: "60s"
+    grace-period: "60s"
+    idle-timeout: "120s"
     peers:
       - callsign: "STATB"
         schedule:
           type: "recurring"
           cron: "*/10 * * * * *"
-          duration: "60s"
+          duration: "180s"

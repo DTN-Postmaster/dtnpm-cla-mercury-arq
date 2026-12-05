@@ -432,14 +432,24 @@ Table of Contents
        *  The receiver updates its link state with the peer's Node EID
           (if EID Length > 0) and Peer MRU (if Local MRU > 0), notifying
           the local BPA that a neighbor link to that EID is active.
-       *  If REPLY_REQ = 1 and the receiver has not recently sent a
-          FRAME_HELLO in the current session (RECOMMENDED cooldown: 10
-          seconds to suppress redundant echoes on simultaneous open), it
-          MUST emit its own FRAME_HELLO with REPLY_REQ = 0.
+       *  If REPLY_REQ = 1 and the receiver has not already transmitted a
+          FRAME_HELLO on this session (or, on sessionless transports
+          such as raw UART, within a local cooldown window of e.g. 10
+          seconds), it MUST emit its own FRAME_HELLO with REPLY_REQ = 0.
    3.  Backward Compatibility: If a legacy peer does not implement
        FRAME_HELLO (0x06), it will silently discard the frame per
        Section 5.6.  The sender falls back to its statically configured
        default MRU and routing table without disrupting the session.
+
+   4.  Graceful Link Teardown (Deferred Drain): When a node initiates a
+       graceful teardown of the underlying stream transport (e.g., an
+       ARQ modem performing a deferred TX queue drain before closing),
+       the CSCL endpoint MUST stop initiating new outbound FRAME_DATA
+       transfers, but SHOULD continue receiving and processing inbound
+       FRAME_DATA frames (including emitting FRAME_ACK) as well as
+       inbound FRAME_ACK frames for already in-flight transfers until
+       the underlying transport confirms disconnection or a teardown
+       timeout expires.
 
 5.2.  Interaction with BPv7 Fragmentation (RFC 9171)
 
@@ -525,7 +535,7 @@ Table of Contents
    To detect silent link drops (common in Bluetooth RFCOMM and serial
    ports), a peer SHOULD transmit a FRAME_PING if no frames have been
    received from the peer within an idle interval T_idle (RECOMMENDED:
-   15 seconds on Bluetooth, 60 seconds on HF ARQ).
+   15 seconds on Bluetooth, 120 seconds on HF ARQ).
 
    Upon receiving a valid FRAME_PING, a node MUST transmit a FRAME_PONG
    with the same 16-bit nonce within 1 second (or at the next available
@@ -546,7 +556,10 @@ Table of Contents
 5.5.  Flow Control (Backpressure)
 
    When a receiver's inbound bundle queue approaches capacity, it SHOULD
-   transmit a FRAME_BACKPRESSURE specifying a Pause Duration.
+   transmit a FRAME_BACKPRESSURE specifying a Pause Duration.  On
+   half-duplex links, Pause Duration SHOULD exceed at least one link
+   turnaround interval (RECOMMENDED: 15000 ms on HF ARQ, 1000 to
+   5000 ms on Bluetooth/UART).
 
    Upon receiving FRAME_BACKPRESSURE with Pause Duration D > 0:
    1.  The sender MUST immediately suspend transmitting new FRAME_DATA

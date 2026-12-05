@@ -14,7 +14,7 @@ clas:
     control-addr: "127.0.0.1:8400"
     data-addr: "127.0.0.1:8401"
     bandwidth: 2300
-    connect-timeout: "30s"
-    grace-period: "15s"
+    connect-timeout: "60s"
+    grace-period: "60s"
     peers:
       - callsign: "STATA"

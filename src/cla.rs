@@ -3,7 +3,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, mpsc, oneshot, watch};
+use tokio::sync::{RwLock, broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info};
 
 use hardy_async::TaskPool;
@@ -16,7 +16,9 @@ use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 
 use crate::config::{Config, PeerEntry, is_valid_callsign, normalize_callsign};
-use crate::driver::{Driver, DriverCommand, MercuryDriverSnapshot, cla_address_to_callsign};
+use crate::driver::{
+    Driver, DriverCommand, MercuryDriverSnapshot, MercuryEvent, cla_address_to_callsign,
+};
 use crate::error::{Error, Result};
 
 struct ClaInner {
@@ -31,6 +33,7 @@ struct ClaInner {
 #[derive(Clone)]
 pub struct MercuryCla {
     config: Config,
+    event_tx: broadcast::Sender<MercuryEvent>,
     inner: Arc<RwLock<Option<ClaInner>>>,
 }
 
@@ -38,10 +41,18 @@ impl MercuryCla {
     /// Creates a new Mercury CLA instance with the given configuration.
     #[must_use]
     pub fn new(config: Config) -> Self {
+        let (event_tx, _) = broadcast::channel(128);
         Self {
             config,
+            event_tx,
             inner: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Subscribes to structured CSCL + Mercury TNC events (`TNC`, `CSCL`).
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<MercuryEvent> {
+        self.event_tx.subscribe()
     }
 
     /// Returns the initialisation parameters for registering this CLA with the BPA.
@@ -86,7 +97,7 @@ impl MercuryCla {
         let timeout = self
             .config
             .connect_timeout
-            .unwrap_or(std::time::Duration::from_secs(30));
+            .unwrap_or(std::time::Duration::from_secs(60));
         match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(Error::DriverClosed),
@@ -94,7 +105,7 @@ impl MercuryCla {
         }
     }
 
-    /// Disconnects any active ARQ session (bounded by a 5s timeout so shutdown cannot deadlock).
+    /// Disconnects any active ARQ session (bounded by `disconnect_timeout`, default 90s).
     pub async fn disconnect(&self) -> Result<()> {
         let cmd_tx = {
             let inner_guard = self.inner.read().await;
@@ -102,8 +113,12 @@ impl MercuryCla {
             inner.cmd_tx.clone()
         };
 
+        let timeout = self
+            .config
+            .disconnect_timeout
+            .unwrap_or(std::time::Duration::from_secs(90));
         let (reply_tx, reply_rx) = oneshot::channel();
-        match tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        match tokio::time::timeout(timeout, async {
             cmd_tx
                 .send(DriverCommand::Disconnect { reply: reply_tx })
                 .await
@@ -248,6 +263,7 @@ impl Cla for MercuryCla {
             tasks.clone(),
             cmd_rx,
             telemetry_tx,
+            self.event_tx.clone(),
         );
 
         let mut inner_guard = self.inner.write().await;

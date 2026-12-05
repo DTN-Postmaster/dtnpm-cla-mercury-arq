@@ -11,7 +11,10 @@ pub use config::{
     Config, CsclConfig, PeerEntry, is_unidentified_callsign, is_valid_callsign, normalize_callsign,
 };
 pub use cscl::{CsclDecoderStats, CsclFrame, DEFAULT_CSCL_MRU};
-pub use driver::{MAX_MERCURY_FRAME, callsign_to_cla_address, cla_address_to_callsign};
+pub use driver::{
+    MAX_MERCURY_FRAME, MercuryDriverSnapshot, MercuryEvent, callsign_to_cla_address,
+    cla_address_to_callsign,
+};
 pub use error::{Error, Result};
 
 use dtnpm_core::coordinator::ContactExecutionEndpoint;

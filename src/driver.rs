@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, trace, warn};
 
@@ -35,11 +35,8 @@ const MAX_TX_QUEUE: usize = 64;
 const MAX_INBOUND_DISPATCHES: usize = 16;
 const BACKPRESSURE_HIGH_WATER: usize = 12;
 
-/// Cooldown before answering a duplicate `FRAME_HELLO(REPLY_REQ=1)` on the same session.
-const HELLO_REPLY_COOLDOWN: Duration = Duration::from_secs(10);
-
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Converts a callsign into a canonical normalized Mercury [`ClaAddress`].
 #[must_use]
@@ -57,6 +54,13 @@ pub fn cla_address_to_callsign(addr: &ClaAddress) -> Option<String> {
             .filter(|s| !s.is_empty()),
         _ => None,
     }
+}
+
+/// Structured operator/UI event emitted by the Mercury ARQ + CSCL driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MercuryEvent {
+    pub tag: &'static str,
+    pub message: String,
 }
 
 /// Live telemetry snapshot exposed by the Mercury ARQ driver.
@@ -77,6 +81,14 @@ pub struct MercuryDriverSnapshot {
     pub cscl_acks_rx: u64,
     pub cscl_retransmissions: u64,
     pub backpressure_active: bool,
+    pub has_pending_transfers: bool,
+    pub in_flight_bundle_id: Option<String>,
+    pub in_flight_seq: Option<u8>,
+    pub in_flight_payload_bytes: u64,
+    pub in_flight_sent_bytes: u64,
+    pub in_flight_progress_pct: u8,
+    pub in_flight_waiting_ack: bool,
+    pub tx_queue_len: usize,
     pub last_error: Option<String>,
     pub updated_at_ms: u64,
 }
@@ -125,8 +137,12 @@ struct InFlightBundle {
     bundle_id: Id,
     seq: u8,
     payload: Bytes,
+    wire_len: usize,
     sent_at: Instant,
     retries: u8,
+    peak_buffer: u32,
+    last_progress_milestone: u8,
+    waiting_ack_logged: bool,
 }
 
 #[derive(Debug)]
@@ -171,6 +187,10 @@ impl CsclSession {
         }
     }
 
+    fn has_pending(&self) -> bool {
+        self.in_flight.is_some() || !self.tx_queue.is_empty() || self.pending_dispatches > 0
+    }
+
     fn is_backpressured(&self, now: Instant) -> bool {
         self.backpressure_until.is_some_and(|until| now < until)
     }
@@ -196,7 +216,10 @@ enum SessionState {
         cscl: Box<CsclSession>,
     },
     Disconnecting {
+        peer_callsign: Option<String>,
+        peer_node_id: Option<NodeId>,
         entered_at: Instant,
+        cscl: Option<Box<CsclSession>>,
     },
 }
 
@@ -222,6 +245,9 @@ pub struct Driver {
     cmd_rx: mpsc::Receiver<DriverCommand>,
     peers: HashMap<String, NodeId>,
     telemetry_tx: watch::Sender<MercuryDriverSnapshot>,
+    event_tx: broadcast::Sender<MercuryEvent>,
+    last_logged_snr: Option<f32>,
+    last_logged_ptt: Option<bool>,
 }
 
 impl Driver {
@@ -232,6 +258,7 @@ impl Driver {
         tasks: Arc<TaskPool>,
         cmd_rx: mpsc::Receiver<DriverCommand>,
         telemetry_tx: watch::Sender<MercuryDriverSnapshot>,
+        event_tx: broadcast::Sender<MercuryEvent>,
     ) -> tokio::task::JoinHandle<()> {
         if let Err(e) = config.validate_callsign() {
             error!("Mercury CLA callsign validation failed: {e}");
@@ -269,6 +296,9 @@ impl Driver {
             cmd_rx,
             peers,
             telemetry_tx,
+            event_tx,
+            last_logged_snr: None,
+            last_logged_ptt: None,
         };
         tokio::spawn(driver.run())
     }
@@ -313,16 +343,7 @@ impl Driver {
         }
     }
 
-    async fn fail_pending_transfers(&self, session: &mut SessionState) {
-        let SessionState::Connected { cscl, .. } = session else {
-            return;
-        };
-        if let Some(flight) = cscl.in_flight.take() {
-            let _ = self
-                .sink
-                .transfer_outcome(&flight.bundle_id, TransferOutcome::Failed)
-                .await;
-        }
+    async fn fail_queued_unsent_transfers(&self, cscl: &mut CsclSession) {
         while let Some(queued) = cscl.tx_queue.pop_front() {
             if queued.ack_req {
                 let _ = self
@@ -333,6 +354,131 @@ impl Driver {
         }
     }
 
+    async fn fail_pending_transfers(&self, session: &mut SessionState) {
+        let cscl = match session {
+            SessionState::Connected { cscl, .. } => cscl.as_mut(),
+            SessionState::Disconnecting {
+                cscl: Some(cscl), ..
+            } => cscl.as_mut(),
+            _ => return,
+        };
+        if let Some(flight) = cscl.in_flight.take() {
+            let _ = self
+                .sink
+                .transfer_outcome(&flight.bundle_id, TransferOutcome::Failed)
+                .await;
+        }
+        self.fail_queued_unsent_transfers(cscl).await;
+    }
+
+    async fn begin_graceful_disconnect(
+        &self,
+        session: &mut SessionState,
+        ctl_writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    ) -> std::io::Result<()> {
+        self.remove_active_session_peer(session).await;
+        let prev = std::mem::replace(session, SessionState::Disconnected);
+        match prev {
+            SessionState::Connected {
+                peer_callsign,
+                peer_node_id,
+                mut cscl,
+                ..
+            } => {
+                // Fail only unsent queued items; keep `in_flight` alive during Mercury's deferred drain.
+                self.fail_queued_unsent_transfers(&mut cscl).await;
+                if let Err(err) = ctl_writer.write_all(b"DISCONNECT\r").await {
+                    if let Some(flight) = cscl.in_flight.take() {
+                        let _ = self
+                            .sink
+                            .transfer_outcome(&flight.bundle_id, TransferOutcome::Failed)
+                            .await;
+                    }
+                    return Err(err);
+                }
+                *session = SessionState::Disconnecting {
+                    peer_callsign: Some(peer_callsign),
+                    peer_node_id: Some(peer_node_id),
+                    entered_at: Instant::now(),
+                    cscl: Some(cscl),
+                };
+            }
+            SessionState::Connecting { .. } => {
+                ctl_writer.write_all(b"DISCONNECT\r").await?;
+                *session = SessionState::Disconnecting {
+                    peer_callsign: None,
+                    peer_node_id: None,
+                    entered_at: Instant::now(),
+                    cscl: None,
+                };
+            }
+            other => {
+                *session = other;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_event(&self, tag: &'static str, message: impl Into<String>) {
+        let msg = message.into();
+        info!(tag, "{msg}");
+        let _ = self.event_tx.send(MercuryEvent { tag, message: msg });
+    }
+
+    fn refresh_pending_telemetry(&self, session: &SessionState) {
+        let (pending, bundle_id, seq, payload_bytes, sent_bytes, progress_pct, waiting_ack, qlen) =
+            match session {
+                SessionState::Connected { cscl, .. }
+                | SessionState::Disconnecting {
+                    cscl: Some(cscl), ..
+                } => {
+                    let qlen = cscl.tx_queue.len();
+                    if let Some(ref flight) = cscl.in_flight {
+                        let total = flight.payload.len() as u64;
+                        let (sent, pct, waiting) = if flight.peak_buffer > 0 {
+                            let cur_buf = self
+                                .telemetry_tx
+                                .borrow()
+                                .buffer_bytes
+                                .unwrap_or(flight.peak_buffer);
+                            let drained = flight
+                                .peak_buffer
+                                .saturating_sub(cur_buf.min(flight.peak_buffer));
+                            let pct = ((u64::from(drained) * 100) / u64::from(flight.peak_buffer))
+                                .min(100) as u8;
+                            let sent = (u64::from(drained) * total) / u64::from(flight.peak_buffer);
+                            (sent, pct, cur_buf == 0)
+                        } else {
+                            (0, 0, false)
+                        };
+                        (
+                            true,
+                            Some(flight.bundle_id.to_string()),
+                            Some(flight.seq),
+                            total,
+                            sent,
+                            pct,
+                            waiting,
+                            qlen,
+                        )
+                    } else {
+                        (cscl.has_pending(), None, None, 0, 0, 0, false, qlen)
+                    }
+                }
+                _ => (false, None, None, 0, 0, 0, false, 0),
+            };
+        self.update_telemetry(|s| {
+            s.has_pending_transfers = pending;
+            s.in_flight_bundle_id = bundle_id;
+            s.in_flight_seq = seq;
+            s.in_flight_payload_bytes = payload_bytes;
+            s.in_flight_sent_bytes = sent_bytes;
+            s.in_flight_progress_pct = progress_pct;
+            s.in_flight_waiting_ack = waiting_ack;
+            s.tx_queue_len = qlen;
+        });
+    }
+
     fn update_telemetry(&self, f: impl FnOnce(&mut MercuryDriverSnapshot)) {
         let mut snap = self.telemetry_tx.borrow().clone();
         f(&mut snap);
@@ -341,11 +487,20 @@ impl Driver {
     }
 
     fn build_hello_wire(&self, reply_req: bool, prepend_flush_zero: bool) -> Bytes {
+        // Omit Node EID URI when it matches the callsign-derived default `dtn://<callsign>/`
+        // (RFC Section 4.6 allows EID Length = 0 when known out-of-band), keeping FRAME_HELLO
+        // compact enough to fit inside a single Mercury DATAC15 startup frame.
+        let default_eid = format!("dtn://{}/", self.config.my_callsign.trim().to_lowercase());
+        let node_eid = self
+            .local_node_id
+            .as_ref()
+            .map(ToString::to_string)
+            .filter(|eid| !eid.eq_ignore_ascii_case(&default_eid));
         let frame = CsclFrame::Hello {
             version: CSCL_VERSION,
             reply_req,
             local_mru: self.config.cscl.effective_local_mru(),
-            node_eid: self.local_node_id.as_ref().map(ToString::to_string),
+            node_eid,
         };
         let encoded = encode_frame(&frame);
         if prepend_flush_zero {
@@ -382,19 +537,34 @@ impl Driver {
                     seq,
                     payload: item.payload.clone(),
                 });
+                let wire_len = wire.len();
+                let payload_len = item.payload.len();
                 if data_frame_tx.send(wire).await.is_err() {
                     cscl.tx_queue.push_front(item);
                     return false;
                 }
+                self.emit_event(
+                    "CSCL",
+                    format!(
+                        "TX start seq={seq} bundle={} ({payload_len}B payload / {wire_len}B COBS, queue={})",
+                        item.bundle_id,
+                        cscl.tx_queue.len()
+                    ),
+                );
                 cscl.in_flight = Some(InFlightBundle {
                     bundle_id: item.bundle_id,
                     seq,
                     payload: item.payload,
+                    wire_len,
                     sent_at: now,
                     retries: 0,
+                    peak_buffer: 0,
+                    last_progress_milestone: 0,
+                    waiting_ack_logged: false,
                 });
                 self.update_telemetry(|s| {
                     s.tx_frames = s.tx_frames.saturating_add(1);
+                    s.has_pending_transfers = true;
                 });
                 break;
             } else {
@@ -411,6 +581,7 @@ impl Driver {
                 }
                 self.update_telemetry(|s| {
                     s.tx_frames = s.tx_frames.saturating_add(1);
+                    s.has_pending_transfers = true;
                 });
             }
         }
@@ -567,17 +738,33 @@ impl Driver {
                     }
 
                     done = dispatch_done_rx.recv() => {
-                        if let Some((ack_seq_opt, acceptance)) = done
-                            && let SessionState::Connected { ref mut cscl, .. } = session
-                        {
-                            cscl.pending_dispatches = cscl.pending_dispatches.saturating_sub(1);
-                            if acceptance == Acceptance::Accepted
-                                && let Some(seq) = ack_seq_opt
-                            {
-                                cscl.last_acked_rx_seq = Some(seq);
-                                let ack = encode_frame(&CsclFrame::Ack { seq });
-                                if ctl_frame_tx.send(ack).await.is_err() {
-                                    break 'session_loop;
+                        if let Some((ack_seq_opt, acceptance)) = done {
+                            let cscl_opt = match &mut session {
+                                SessionState::Connected { cscl, .. } => Some(cscl.as_mut()),
+                                SessionState::Disconnecting { cscl: Some(cscl), .. } => Some(cscl.as_mut()),
+                                _ => None,
+                            };
+                            if let Some(cscl) = cscl_opt {
+                                cscl.pending_dispatches = cscl.pending_dispatches.saturating_sub(1);
+                                if acceptance == Acceptance::Accepted
+                                    && let Some(seq) = ack_seq_opt
+                                {
+                                    cscl.last_acked_rx_seq = Some(seq);
+                                    let ack = encode_frame(&CsclFrame::Ack { seq });
+                                    if ctl_frame_tx.send(ack).await.is_err() {
+                                        break 'session_loop;
+                                    }
+                                    self.emit_event(
+                                        "CSCL",
+                                        format!("RX seq={seq} accepted by BPA (FRAME_ACK sent)"),
+                                    );
+                                } else if acceptance == Acceptance::Refused
+                                    && let Some(seq) = ack_seq_opt
+                                {
+                                    self.emit_event(
+                                        "CSCL",
+                                        format!("RX seq={seq} refused by BPA (FRAME_ACK withheld)"),
+                                    );
                                 }
                             }
                         }
@@ -607,6 +794,7 @@ impl Driver {
                         }
                     }
                 }
+                self.refresh_pending_telemetry(&session);
             }
 
             self.fail_pending_transfers(&mut session).await;
@@ -619,6 +807,7 @@ impl Driver {
                 s.connected_peer = None;
                 s.peer_mru = None;
                 s.backpressure_active = false;
+                s.has_pending_transfers = false;
             });
             let _ = &session;
             if let Some(reply) = pending_connect_reply.take() {
@@ -700,10 +889,7 @@ impl Driver {
                     && last_activity.elapsed() >= idle_to
                 {
                     info!("idle timeout reached for peer {peer_callsign}, issuing disconnect");
-                    self.fail_pending_transfers(session).await;
-                    self.remove_active_session_peer(session).await;
-                    let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
-                    *session = SessionState::Disconnecting { entered_at: now };
+                    let _ = self.begin_graceful_disconnect(session, ctl_writer).await;
                     return true;
                 }
 
@@ -745,13 +931,29 @@ impl Driver {
                         if data_frame_tx.send(wire).await.is_err() {
                             return false;
                         }
+                        if let Some(ref flight) = cscl.in_flight {
+                            self.emit_event(
+                                "CSCL",
+                                format!(
+                                    "RTO retry {}/{} seq={} bundle={}",
+                                    flight.retries,
+                                    self.config.cscl.ack_max_retries,
+                                    flight.seq,
+                                    flight.bundle_id
+                                ),
+                            );
+                        }
                         self.update_telemetry(|s| {
                             s.cscl_retransmissions = s.cscl_retransmissions.saturating_add(1);
                             s.retries = s.retries.saturating_add(1);
                         });
                     } else if let Some(bundle_id) = failed_bundle {
-                        warn!(
-                            "CSCL ACK retries exhausted for bundle {bundle_id}; reporting failure"
+                        self.emit_event(
+                            "CSCL",
+                            format!(
+                                "TX failed bundle={bundle_id} (ACK retries exhausted after {})",
+                                self.config.cscl.ack_max_retries
+                            ),
                         );
                         cscl.in_flight = None;
                         let _ = self
@@ -786,7 +988,12 @@ impl Driver {
                             self.fail_pending_transfers(session).await;
                             self.remove_active_session_peer(session).await;
                             let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
-                            *session = SessionState::Disconnecting { entered_at: now };
+                            *session = SessionState::Disconnecting {
+                                peer_callsign: None,
+                                peer_node_id: None,
+                                entered_at: now,
+                                cscl: None,
+                            };
                             return false;
                         }
                         let nonce = cscl.next_nonce();
@@ -797,6 +1004,7 @@ impl Driver {
                             return false;
                         }
                     }
+                    self.refresh_pending_telemetry(session);
                 }
             }
             SessionState::Connecting {
@@ -819,12 +1027,21 @@ impl Driver {
                     }
                 }
             }
-            SessionState::Disconnecting { entered_at }
-                if entered_at.elapsed() >= DISCONNECT_TIMEOUT =>
+            SessionState::Disconnecting { entered_at, .. }
+                if entered_at.elapsed()
+                    >= self
+                        .config
+                        .disconnect_timeout
+                        .unwrap_or(DEFAULT_DISCONNECT_TIMEOUT) =>
             {
+                let disconnect_to = self
+                    .config
+                    .disconnect_timeout
+                    .unwrap_or(DEFAULT_DISCONNECT_TIMEOUT);
                 warn!(
-                    "Mercury disconnect handshake timed out after {DISCONNECT_TIMEOUT:?}; forcing Disconnected"
+                    "Mercury disconnect handshake timed out after {disconnect_to:?}; forcing Disconnected"
                 );
+                self.fail_pending_transfers(session).await;
                 *session = SessionState::Disconnected;
                 if let Some(reply) = pending_disconnect_reply.take() {
                     let _ = reply.send(Err(Error::Timeout));
@@ -843,19 +1060,29 @@ impl Driver {
         data_frame_tx: &mpsc::Sender<Bytes>,
         dispatch_done_tx: &mpsc::Sender<(Option<u8>, Acceptance)>,
     ) -> bool {
-        let SessionState::Connected {
-            peer_callsign,
-            peer_node_id,
-            last_activity,
-            cscl,
-        } = session
-        else {
-            warn!("received CSCL frame while session not connected; dropping");
-            return true;
+        let now = Instant::now();
+        let (is_disconnecting, peer_callsign, peer_node_id, cscl) = match session {
+            SessionState::Connected {
+                peer_callsign,
+                peer_node_id,
+                last_activity,
+                cscl,
+            } => {
+                *last_activity = now;
+                (false, peer_callsign, peer_node_id, cscl)
+            }
+            SessionState::Disconnecting {
+                peer_callsign: Some(peer_callsign),
+                peer_node_id: Some(peer_node_id),
+                cscl: Some(cscl),
+                ..
+            } => (true, peer_callsign, peer_node_id, cscl),
+            _ => {
+                warn!("received CSCL frame while session not connected; dropping");
+                return true;
+            }
         };
 
-        let now = Instant::now();
-        *last_activity = now;
         cscl.last_rx_activity = now;
         cscl.ping_pending = None;
         cscl.ping_retries = 0;
@@ -875,24 +1102,34 @@ impl Driver {
                         s.peer_mru = Some(local_mru);
                     });
                 }
+                let m_eff = self
+                    .config
+                    .cscl
+                    .effective_max_tx_mru()
+                    .min(cscl.peer_mru.unwrap_or(u16::MAX));
+                self.emit_event(
+                    "CSCL",
+                    format!(
+                        "HELLO from {peer_callsign}: eid={}, peer_mru={local_mru}B, M_eff={m_eff}B",
+                        node_eid.as_deref().unwrap_or("<none>")
+                    ),
+                );
                 if let Some(eid_str) = node_eid {
                     if let Ok(parsed_nid) = eid_str.parse::<NodeId>() {
                         *peer_node_id = parsed_nid.clone();
                         let _ = self.cache_peer(peer_callsign, Some(parsed_nid.clone()));
-                        let cla_addr = callsign_to_cla_address(peer_callsign);
-                        let _ = self
-                            .sink
-                            .add_peer(cla_addr, std::slice::from_ref(&parsed_nid))
-                            .await;
+                        if !is_disconnecting {
+                            let cla_addr = callsign_to_cla_address(peer_callsign);
+                            let _ = self
+                                .sink
+                                .add_peer(cla_addr, std::slice::from_ref(&parsed_nid))
+                                .await;
+                        }
                     } else {
                         warn!("ignoring invalid Node EID URI in FRAME_HELLO: {eid_str:?}");
                     }
                 }
-                if reply_req
-                    && cscl
-                        .hello_sent_at
-                        .is_none_or(|t| t.elapsed() >= HELLO_REPLY_COOLDOWN)
-                {
+                if !is_disconnecting && reply_req && cscl.hello_sent_at.is_none() {
                     let hello_wire = self.build_hello_wire(false, false);
                     if ctl_frame_tx.send(hello_wire).await.is_err() {
                         return false;
@@ -909,13 +1146,28 @@ impl Driver {
                     s.rx_frames = s.rx_frames.saturating_add(1);
                 });
                 if ack_req && cscl.last_acked_rx_seq == Some(seq) {
-                    debug!("duplicate CSCL FRAME_DATA seq={seq}; re-emitting FRAME_ACK");
+                    self.emit_event(
+                        "CSCL",
+                        format!("RX duplicate seq={seq} -> re-emitted FRAME_ACK"),
+                    );
                     let ack = encode_frame(&CsclFrame::Ack { seq });
                     if ctl_frame_tx.send(ack).await.is_err() {
                         return false;
                     }
                     return true;
                 }
+                self.emit_event(
+                    "CSCL",
+                    format!(
+                        "RX {} ({}B) from {peer_callsign}",
+                        if ack_req {
+                            format!("seq={seq}")
+                        } else {
+                            "unacked".to_string()
+                        },
+                        payload.len()
+                    ),
+                );
 
                 if cscl.pending_dispatches >= BACKPRESSURE_HIGH_WATER {
                     let bp = encode_frame(&CsclFrame::Backpressure {
@@ -957,6 +1209,14 @@ impl Driver {
             CsclFrame::Ack { seq } => {
                 let matched = cscl.in_flight.as_ref().is_some_and(|f| f.seq == seq);
                 if matched && let Some(flight) = cscl.in_flight.take() {
+                    let elapsed_s = flight.sent_at.elapsed().as_secs_f32();
+                    self.emit_event(
+                        "CSCL",
+                        format!(
+                            "ACK seq={seq} bundle={} completed in {elapsed_s:.1}s",
+                            flight.bundle_id
+                        ),
+                    );
                     self.update_telemetry(|s| {
                         s.cscl_acks_rx = s.cscl_acks_rx.saturating_add(1);
                     });
@@ -964,7 +1224,7 @@ impl Driver {
                         .sink
                         .transfer_outcome(&flight.bundle_id, TransferOutcome::Completed)
                         .await;
-                    if !self.try_flush_tx(cscl, data_frame_tx).await {
+                    if !is_disconnecting && !self.try_flush_tx(cscl, data_frame_tx).await {
                         return false;
                     }
                 } else {
@@ -982,14 +1242,16 @@ impl Driver {
             }
             CsclFrame::Backpressure { pause_ms } => {
                 if pause_ms == 0 {
+                    self.emit_event("CSCL", "BACKPRESSURE cleared (resuming TX)");
                     cscl.backpressure_until = None;
                     self.update_telemetry(|s| {
                         s.backpressure_active = false;
                     });
-                    if !self.try_flush_tx(cscl, data_frame_tx).await {
+                    if !is_disconnecting && !self.try_flush_tx(cscl, data_frame_tx).await {
                         return false;
                     }
                 } else {
+                    self.emit_event("CSCL", format!("BACKPRESSURE pause {pause_ms}ms"));
                     cscl.backpressure_until =
                         Some(now + Duration::from_millis(u64::from(pause_ms)));
                     self.update_telemetry(|s| {
@@ -998,6 +1260,7 @@ impl Driver {
                 }
             }
         }
+        self.refresh_pending_telemetry(session);
         true
     }
 
@@ -1053,15 +1316,10 @@ impl Driver {
 
             DriverCommand::Disconnect { reply } => match session {
                 SessionState::Connected { .. } | SessionState::Connecting { .. } => {
-                    self.fail_pending_transfers(session).await;
-                    self.remove_active_session_peer(session).await;
-                    if let Err(err) = ctl_writer.write_all(b"DISCONNECT\r").await {
+                    if let Err(err) = self.begin_graceful_disconnect(session, ctl_writer).await {
                         *session = SessionState::Disconnected;
                         let _ = reply.send(Err(Error::Io(err)));
                     } else {
-                        *session = SessionState::Disconnecting {
-                            entered_at: Instant::now(),
-                        };
                         *pending_disconnect_reply = Some(reply);
                     }
                 }
@@ -1083,6 +1341,7 @@ impl Driver {
                     s.connecting_peer = None;
                     s.peer_mru = None;
                     s.backpressure_active = false;
+                    s.has_pending_transfers = false;
                     s.ptt_tx = false;
                 });
                 let _ = reply.send(Ok(()));
@@ -1164,6 +1423,7 @@ impl Driver {
                 if !self.try_flush_tx(cscl, data_frame_tx).await {
                     return false;
                 }
+                self.refresh_pending_telemetry(session);
             }
 
             DriverCommand::IsConnected { reply } => {
@@ -1305,6 +1565,60 @@ impl Driver {
         }
     }
 
+    fn update_buffer_progress(&self, session: &mut SessionState, buffer_bytes: u32) {
+        let cscl = match session {
+            SessionState::Connected { cscl, .. }
+            | SessionState::Disconnecting {
+                cscl: Some(cscl), ..
+            } => cscl.as_mut(),
+            _ => return,
+        };
+        let Some(ref mut flight) = cscl.in_flight else {
+            return;
+        };
+
+        flight.peak_buffer = flight.peak_buffer.max(buffer_bytes);
+        if flight.peak_buffer == 0 {
+            return;
+        }
+
+        let drained = flight
+            .peak_buffer
+            .saturating_sub(buffer_bytes.min(flight.peak_buffer));
+        let pct = ((u64::from(drained) * 100) / u64::from(flight.peak_buffer)).min(100) as u8;
+        let payload_len = flight.payload.len() as u64;
+        let sent_est = (u64::from(drained) * payload_len) / u64::from(flight.peak_buffer);
+
+        if buffer_bytes == 0 && !flight.waiting_ack_logged {
+            flight.waiting_ack_logged = true;
+            flight.last_progress_milestone = 100;
+            self.emit_event(
+                "CSCL",
+                format!(
+                    "TX seq={} modem buffer drained (100% of {}B / {}B COBS), waiting FRAME_ACK",
+                    flight.seq, payload_len, flight.wire_len
+                ),
+            );
+        } else {
+            let milestone = match pct {
+                75..=99 => 75,
+                50..=74 => 50,
+                25..=49 => 25,
+                _ => 0,
+            };
+            if milestone > flight.last_progress_milestone {
+                flight.last_progress_milestone = milestone;
+                self.emit_event(
+                    "CSCL",
+                    format!(
+                        "TX seq={} progress {milestone}% (~{sent_est}/{payload_len}B, modem buffer={buffer_bytes}B)",
+                        flight.seq
+                    ),
+                );
+            }
+        }
+    }
+
     async fn handle_ctl_line(
         &mut self,
         line: &str,
@@ -1337,7 +1651,9 @@ impl Driver {
                 return;
             };
 
-            info!("Mercury ARQ CONNECTED with peer {peer} ({peer_node})");
+            self.last_logged_snr = None;
+            self.last_logged_ptt = None;
+            self.emit_event("TNC", format!("CONNECTED to {peer} ({peer_node})"));
 
             let cla_addr = callsign_to_cla_address(&peer);
             let _ = self
@@ -1373,7 +1689,9 @@ impl Driver {
                 let _ = reply.send(Ok(()));
             }
         } else if line == "DISCONNECTED" {
-            info!("Mercury ARQ DISCONNECTED");
+            self.last_logged_snr = None;
+            self.last_logged_ptt = None;
+            self.emit_event("TNC", "DISCONNECTED");
             self.fail_pending_transfers(session).await;
             self.remove_active_session_peer(session).await;
             *session = SessionState::Disconnected;
@@ -1383,6 +1701,7 @@ impl Driver {
                 s.connecting_peer = None;
                 s.peer_mru = None;
                 s.backpressure_active = false;
+                s.has_pending_transfers = false;
                 s.ptt_tx = false;
             });
 
@@ -1410,15 +1729,30 @@ impl Driver {
             .or_else(|| line.strip_prefix("SN "))
         {
             if let Ok(snr) = rest.trim().parse::<f32>() {
+                let significant = self
+                    .last_logged_snr
+                    .is_none_or(|prev| (snr - prev).abs() >= 1.0);
+                if significant {
+                    self.last_logged_snr = Some(snr);
+                    self.emit_event("TNC", format!("SNR {snr:.1} dB"));
+                }
                 self.update_telemetry(|s| {
                     s.snr_db = Some(snr);
                 });
             }
         } else if line.eq_ignore_ascii_case("PTT ON") {
+            if self.last_logged_ptt != Some(true) {
+                self.last_logged_ptt = Some(true);
+                self.emit_event("TNC", "PTT ON");
+            }
             self.update_telemetry(|s| {
                 s.ptt_tx = true;
             });
         } else if line.eq_ignore_ascii_case("PTT OFF") {
+            if self.last_logged_ptt != Some(false) {
+                self.last_logged_ptt = Some(false);
+                self.emit_event("TNC", "PTT OFF");
+            }
             self.update_telemetry(|s| {
                 s.ptt_tx = false;
             });
@@ -1428,6 +1762,7 @@ impl Driver {
             self.update_telemetry(|s| {
                 s.buffer_bytes = Some(bytes);
             });
+            self.update_buffer_progress(session, bytes);
         }
     }
 }
@@ -1471,6 +1806,7 @@ mod tests {
     fn make_test_driver() -> Driver {
         let (_tx, rx) = mpsc::channel(8);
         let (tel_tx, _tel_rx) = watch::channel(MercuryDriverSnapshot::default());
+        let (event_tx, _) = broadcast::channel(16);
         let config = Config {
             my_callsign: "F4JXQ".into(),
             ..Default::default()
@@ -1483,6 +1819,9 @@ mod tests {
             cmd_rx: rx,
             peers: HashMap::new(),
             telemetry_tx: tel_tx,
+            event_tx,
+            last_logged_snr: None,
+            last_logged_ptt: None,
         }
     }
 
@@ -1516,7 +1855,10 @@ mod tests {
         let (disc_tx, disc_rx) = oneshot::channel();
         pending_disconnect = Some(disc_tx);
         session = SessionState::Disconnecting {
+            peer_callsign: None,
+            peer_node_id: None,
             entered_at: Instant::now(),
+            cscl: None,
         };
         driver
             .handle_ctl_line(
@@ -1583,5 +1925,36 @@ mod tests {
     fn test_callsign_address_roundtrip_normalizes_whitespace_and_case() {
         let addr = callsign_to_cla_address("  on4kst-1 ");
         assert_eq!(cla_address_to_callsign(&addr).as_deref(), Some("ON4KST-1"));
+    }
+
+    #[test]
+    fn test_build_hello_omits_default_callsign_eid_and_keeps_custom_eid() {
+        let mut driver = make_test_driver();
+        // Default EID "dtn://f4jxq/" matches my_callsign "F4JXQ" -> omitted (<= 11B with 0x00)
+        let wire_default = driver.build_hello_wire(true, true);
+        assert!(wire_default.len() <= 11);
+        let mut dec = CsclStreamDecoder::new(2048);
+        assert_eq!(
+            dec.push_bytes(&wire_default),
+            vec![CsclFrame::Hello {
+                version: CSCL_VERSION,
+                reply_req: true,
+                local_mru: 2048,
+                node_eid: None,
+            }]
+        );
+
+        // Non-default EID "ipn:42.0" -> explicitly advertised
+        driver.local_node_id = Some("ipn:42.0".parse().unwrap());
+        let wire_custom = driver.build_hello_wire(false, false);
+        assert_eq!(
+            dec.push_bytes(&wire_custom),
+            vec![CsclFrame::Hello {
+                version: CSCL_VERSION,
+                reply_req: false,
+                local_mru: 2048,
+                node_eid: Some("ipn:42.0".to_string()),
+            }]
+        );
     }
 }

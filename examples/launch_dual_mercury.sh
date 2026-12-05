@@ -21,7 +21,40 @@ else
     exit 1
 fi
 
-BIN_MERCURY="${MERCURY_DIR}/mercury"
+SIMPLEX_ARG="--simplex"
+USE_UI=false
+for arg in "$@"; do
+    case "$arg" in
+        --duplex)
+            SIMPLEX_ARG="--duplex"
+            ;;
+        --simplex)
+            SIMPLEX_ARG="--simplex"
+            ;;
+        --ui)
+            USE_UI=true
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--simplex|--duplex] [--ui]"
+            echo "  --simplex   Pont audio half-duplex (défaut)"
+            echo "  --duplex    Pont audio full-duplex"
+            echo "  --ui        Utiliser 'mercury-ui' au lieu de 'mercury'"
+            exit 0
+            ;;
+        *)
+            echo "[-] Option inconnue : $arg"
+            echo "Usage: $0 [--simplex|--duplex] [--ui]"
+            exit 1
+            ;;
+    esac
+done
+
+if [[ "${USE_UI}" == true ]]; then
+    BIN_NAME="mercury-ui"
+else
+    BIN_NAME="mercury"
+fi
+BIN_MERCURY="${MERCURY_DIR}/${BIN_NAME}"
 SIM_DIR="${MERCURY_DIR}/simulation"
 PIPE_DIR="${SIM_DIR}/pipes"
 LOG_DIR="${SIM_DIR}/logs"
@@ -48,8 +81,12 @@ PORT_B_BCAST=8500
 
 # Vérification du binaire
 if [[ ! -x "${BIN_MERCURY}" ]]; then
-    echo "[-] Erreur : Le binaire 'mercury' est introuvable ou non exécutable (${BIN_MERCURY})."
-    echo "    Veuillez compiler le projet avec 'make' dans ${MERCURY_DIR} avant de lancer ce script."
+    echo "[-] Erreur : Le binaire '${BIN_NAME}' est introuvable ou non exécutable (${BIN_MERCURY})."
+    if [[ "${USE_UI}" == true ]]; then
+        echo "    Veuillez compiler l'interface avec 'make fyne-ui' dans ${MERCURY_DIR} avant de lancer ce script."
+    else
+        echo "    Veuillez compiler le projet avec 'make' dans ${MERCURY_DIR} avant de lancer ce script."
+    fi
     exit 1
 fi
 
@@ -91,20 +128,8 @@ cleanup() {
 
 trap cleanup EXIT INT TERM
 
-SIMPLEX_ARG="--simplex"
-for arg in "$@"; do
-    case "$arg" in
-        --duplex)
-            SIMPLEX_ARG="--duplex"
-            ;;
-        --simplex)
-            SIMPLEX_ARG="--simplex"
-            ;;
-    esac
-done
-
 # Démarrage des deux instances Mercury (depuis MERCURY_DIR pour résoudre les chemins relatifs simulation/pipes/*.fifo)
-echo "[*] Démarrage de la Station A (STATA)..."
+echo "[*] Démarrage de la Station A (STATA) avec ${BIN_NAME}..."
 (cd "${MERCURY_DIR}" && exec "${BIN_MERCURY}" -C "${CONFIG_A}") > "${LOG_A}" 2>&1 &
 PID_A=$!
 
@@ -143,13 +168,13 @@ cat << EOF
 ======================================================================
   MERCURY DUAL-INSTANCE SIMULATOR (PONT AUDIO TEMPS-REEL 8 kHz)
 ======================================================================
-  Instance A [STATA] (PID: ${PID_A}):
+  Instance A [STATA] (${BIN_NAME}, PID: ${PID_A}):
     - Port Contrôle TNC  : ${PORT_A_CTL}
     - Port Données ARQ   : ${PORT_A_DATA}
     - Port Broadcast     : ${PORT_A_BCAST}
     - Log                : ${LOG_A}
 
-  Instance B [STATB] (PID: ${PID_B}):
+  Instance B [STATB] (${BIN_NAME}, PID: ${PID_B}):
     - Port Contrôle TNC  : ${PORT_B_CTL}
     - Port Données ARQ   : ${PORT_B_DATA}
     - Port Broadcast     : ${PORT_B_BCAST}

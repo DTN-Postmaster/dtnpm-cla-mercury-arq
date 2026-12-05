@@ -173,7 +173,7 @@ async fn test_mock_mercury_cscl_session_lifecycle_and_dedup() {
                 version: CSCL_VERSION,
                 reply_req: true,
                 local_mru: 2048,
-                node_eid: Some("dtn://stata/".to_string()),
+                node_eid: None,
             }
         );
 
@@ -242,6 +242,7 @@ async fn test_mock_mercury_cscl_session_lifecycle_and_dedup() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_secs(5)),
         grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
         idle_timeout: None,
         peers: vec![PeerEntry {
             callsign: "STATB".into(),
@@ -352,6 +353,7 @@ async fn test_forward_verifies_destination_and_dynamic_mru() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_secs(5)),
         grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
         idle_timeout: None,
         peers: Vec::new(),
         cscl: CsclConfig::default(),
@@ -497,6 +499,7 @@ async fn test_cscl_backpressure_ping_pong_and_keepalive_fail() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_secs(5)),
         grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
         idle_timeout: None,
         peers: Vec::new(),
         cscl: CsclConfig {
@@ -611,6 +614,7 @@ async fn test_cscl_refused_withholds_ack_and_unacked_returns_sent() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_secs(5)),
         grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
         idle_timeout: None,
         peers: Vec::new(),
         cscl: CsclConfig {
@@ -694,6 +698,7 @@ async fn test_wrong_and_connect_timeout_reset_state_and_tcp_drop_cleans_up() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_millis(600)),
         grace_period: Some(Duration::from_secs(2)),
+        disconnect_timeout: Some(Duration::from_secs(2)),
         idle_timeout: None,
         peers: Vec::new(),
         cscl: CsclConfig::default(),
@@ -764,6 +769,7 @@ async fn test_disconnect_times_out_within_five_seconds_on_stalled_tnc() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_secs(2)),
         grace_period: Some(Duration::from_secs(2)),
+        disconnect_timeout: Some(Duration::from_secs(2)),
         idle_timeout: None,
         peers: Vec::new(),
         cscl: CsclConfig::default(),
@@ -778,7 +784,7 @@ async fn test_disconnect_times_out_within_five_seconds_on_stalled_tnc() {
     let err = cla.disconnect().await.unwrap_err();
     let elapsed = start.elapsed();
     assert!(matches!(err, dtnpm_cla_mercury_arq::Error::Timeout));
-    assert!(elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(7));
+    assert!(elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4));
 
     cla.on_unregister().await;
 }
@@ -865,6 +871,7 @@ async fn test_cscl_rto_retransmission_backpressure_deferral_and_failure() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_secs(5)),
         grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
         idle_timeout: None,
         peers: Vec::new(),
         cscl: CsclConfig {
@@ -982,6 +989,7 @@ async fn test_cscl_half_duplex_keepalive_gated_by_ptt_and_buffer() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_secs(5)),
         grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
         idle_timeout: None,
         peers: Vec::new(),
         cscl: CsclConfig {
@@ -1098,6 +1106,7 @@ async fn test_cscl_hello_reply_cooldown_and_invalid_eid_preserves_state() {
         bandwidth: 2300,
         connect_timeout: Some(Duration::from_secs(5)),
         grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
         idle_timeout: None,
         peers: Vec::new(),
         cscl: CsclConfig {
@@ -1117,6 +1126,139 @@ async fn test_cscl_hello_reply_cooldown_and_invalid_eid_preserves_state() {
     let snap = cla.telemetry_snapshot().await;
     assert_eq!(snap.peer_mru, Some(1024));
     assert_eq!(received_bundles.lock().await.len(), 1);
+
+    cla.on_unregister().await;
+}
+
+#[tokio::test]
+async fn test_cscl_disconnect_drain_receives_data_and_ack_before_disconnected() {
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_addr = ctl_listener.local_addr().unwrap();
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (ctl_sock, _) = ctl_listener.accept().await.unwrap();
+        let (mut data_sock, _) = data_listener.accept().await.unwrap();
+        let (mut ctl_r, mut ctl_w) = ctl_sock.into_split();
+
+        let mut buf = [0u8; 512];
+        let mut cmd_buf = String::new();
+        loop {
+            let n = ctl_r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            cmd_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if cmd_buf.contains("CONNECT STATA STATB") {
+                cmd_buf.clear();
+                ctl_w.write_all(b"CONNECTED STATA STATB\r").await.unwrap();
+                break;
+            }
+        }
+
+        let mut decoder = CsclStreamDecoder::new(2048);
+        let _hello = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+
+        // Read outbound FRAME_DATA(seq)
+        let CsclFrame::Data {
+            ack_req: true, seq, ..
+        } = read_next_cscl_frame(&mut data_sock, &mut decoder).await
+        else {
+            panic!("expected outbound FRAME_DATA");
+        };
+
+        // Wait for DISCONNECT command from CLA
+        loop {
+            let n = ctl_r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            cmd_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if cmd_buf.contains("DISCONNECT") {
+                break;
+            }
+        }
+
+        // Simulate Mercury's deferred drain: send reverse FRAME_DATA + FRAME_ACK *while* Disconnecting
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Data {
+                ack_req: true,
+                seq: 11,
+                payload: Bytes::from_static(b"reply during mercury drain"),
+            }))
+            .await
+            .unwrap();
+        let rev_ack = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(rev_ack, CsclFrame::Ack { seq: 11 });
+
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Ack { seq }))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ctl_w.write_all(b"DISCONNECTED\r").await.unwrap();
+    });
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig {
+            keepalive_idle: None,
+            ..CsclConfig::default()
+        },
+    };
+
+    let cla = MercuryCla::new(config);
+    let sink = MockSink::new();
+    let received_bundles = sink.received_bundles.clone();
+    let outcomes = sink.transfer_outcomes.clone();
+    cla.on_register(Box::new(sink), &[], None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cla.connect_peer("STATB", None).await.unwrap();
+
+    let peer_b = dtnpm_cla_mercury_arq::callsign_to_cla_address("STATB");
+    let bundle_id = Id {
+        source: "dtn://stata/".parse().unwrap(),
+        timestamp: CreationTimestamp::now(),
+        fragment_info: None,
+    };
+    let payload = Bytes::from_static(b"outbound before disconnect");
+    let mut stream = payload.clone();
+    let res = cla
+        .forward(None, &peer_b, &bundle_id, payload.len() as u64, &mut stream)
+        .await
+        .unwrap();
+    assert!(matches!(res, ForwardBundleResult::Accepted));
+
+    // Immediately initiate disconnect while in-flight ACK and reverse bundle are still draining
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cla.disconnect()
+        .await
+        .expect("graceful drain disconnect succeeds");
+    assert!(!cla.is_connected().await);
+
+    {
+        let rx = received_bundles.lock().await;
+        assert_eq!(rx.len(), 1);
+        assert_eq!(&rx[0][..], b"reply during mercury drain");
+    }
+    {
+        let recorded = outcomes.lock().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, bundle_id);
+        assert_eq!(recorded[0].1, TransferOutcome::Completed);
+    }
 
     cla.on_unregister().await;
 }

@@ -73,11 +73,15 @@ fn default_bandwidth() -> u32 {
 }
 
 fn default_connect_timeout() -> Duration {
-    Duration::from_secs(30)
+    Duration::from_secs(60)
 }
 
 fn default_grace_period() -> Duration {
-    Duration::from_secs(30)
+    Duration::from_secs(60)
+}
+
+fn default_disconnect_timeout() -> Duration {
+    Duration::from_secs(90)
 }
 
 fn default_local_mru() -> u16 {
@@ -97,7 +101,7 @@ fn default_ack_max_retries() -> u8 {
 }
 
 fn default_keepalive_idle() -> Option<Duration> {
-    Some(Duration::from_secs(60))
+    Some(Duration::from_secs(120))
 }
 
 fn default_keepalive_max_retries() -> u8 {
@@ -105,7 +109,7 @@ fn default_keepalive_max_retries() -> u8 {
 }
 
 fn default_backpressure_pause_ms() -> u16 {
-    5000
+    15_000
 }
 
 /// Configuration for the CSCL (`draft-f4jxq-dtn-cscl-02`) framing and link-control layer.
@@ -255,19 +259,26 @@ pub struct Config {
     /// ARQ bandwidth in Hz (e.g. 500, 2300, 2750; default 2300).
     pub bandwidth: u32,
 
-    /// Connect handshake timeout (default: 30s).
+    /// Connect handshake timeout (default: 60s).
     #[cfg_attr(
         feature = "serde",
         serde(with = "dtnpm_core::duration::serde_duration_opt", default)
     )]
     pub connect_timeout: Option<Duration>,
 
-    /// Grace period after contact duration expires to drain an in-flight bundle (default: 30s).
+    /// Grace period after contact duration expires to drain an in-flight bundle (default: 60s).
     #[cfg_attr(
         feature = "serde",
         serde(with = "dtnpm_core::duration::serde_duration_opt", default)
     )]
     pub grace_period: Option<Duration>,
+
+    /// Timeout waiting for Mercury `DISCONNECTED` during deferred ARQ drain (default: 90s).
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "dtnpm_core::duration::serde_duration_opt", default)
+    )]
+    pub disconnect_timeout: Option<Duration>,
 
     /// Idle timeout after which an active session with no traffic is closed (optional).
     #[cfg_attr(
@@ -294,6 +305,7 @@ impl Default for Config {
             bandwidth: default_bandwidth(),
             connect_timeout: Some(default_connect_timeout()),
             grace_period: Some(default_grace_period()),
+            disconnect_timeout: Some(default_disconnect_timeout()),
             idle_timeout: None,
             peers: Vec::new(),
             cscl: CsclConfig::default(),
