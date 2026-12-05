@@ -16,9 +16,7 @@ use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 
 use crate::config::{Config, PeerEntry, is_valid_callsign, normalize_callsign};
-use crate::driver::{
-    Driver, DriverCommand, MAX_MERCURY_FRAME, MercuryDriverSnapshot, cla_address_to_callsign,
-};
+use crate::driver::{Driver, DriverCommand, MercuryDriverSnapshot, cla_address_to_callsign};
 use crate::error::{Error, Result};
 
 struct ClaInner {
@@ -52,7 +50,7 @@ impl MercuryCla {
         ClaInit {
             address_type: None,
             lane_count: NonZeroU32::new(1),
-            max_bundle_size: NonZeroU64::new(MAX_MERCURY_FRAME as u64),
+            max_bundle_size: NonZeroU64::new(u64::from(self.config.cscl.effective_local_mru())),
         }
     }
 
@@ -233,7 +231,7 @@ impl Cla for MercuryCla {
     async fn on_register(
         &self,
         sink: Box<dyn Sink>,
-        _node_ids: &[NodeId],
+        node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
         info!("registering Mercury ARQ CLA with BPA");
@@ -241,9 +239,11 @@ impl Cla for MercuryCla {
         let tasks = Arc::new(TaskPool::new());
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (telemetry_tx, telemetry_rx) = watch::channel(MercuryDriverSnapshot::default());
+        let local_node_id = node_ids.first().cloned();
 
         let driver_handle = Driver::spawn(
             self.config.clone(),
+            local_node_id,
             sink.clone(),
             tasks.clone(),
             cmd_rx,
@@ -289,10 +289,11 @@ impl Cla for MercuryCla {
             inner.cmd_tx.clone()
         };
 
-        if total_len > MAX_MERCURY_FRAME as u64 {
+        let max_tx = u64::from(self.config.cscl.effective_max_tx_mru());
+        if total_len > max_tx {
             return Err(hardy_bpa::cla::Error::from(Error::PayloadTooLarge {
                 size: total_len,
-                max: MAX_MERCURY_FRAME as u64,
+                max: max_tx,
             }));
         }
 
@@ -305,13 +306,14 @@ impl Cla for MercuryCla {
             .map_err(crate::error::Error::Buffer)?;
 
         debug!(
-            "forwarding bundle {bundle_id} ({} bytes) for {target_callsign} over Mercury ARQ data socket",
+            "forwarding bundle {bundle_id} ({} bytes) for {target_callsign} over Mercury ARQ CSCL",
             bundle_bytes.len()
         );
 
         let (reply_tx, reply_rx) = oneshot::channel();
         cmd_tx
             .send(DriverCommand::ForwardBundle {
+                bundle_id: bundle_id.clone(),
                 target_callsign,
                 data: bundle_bytes,
                 reply: reply_tx,

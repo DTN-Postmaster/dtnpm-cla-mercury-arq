@@ -7,3 +7,5 @@ test-results/
 *.db
 *.db-wal
 *.db-shm
+fuzz/corpus/
+fuzz/artifacts/

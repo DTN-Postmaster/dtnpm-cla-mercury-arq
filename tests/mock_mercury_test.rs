@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -6,8 +7,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use dtnpm_cla_mercury_arq::{Config, MercuryCla, PeerEntry};
-use hardy_bpa::cla::{Acceptance, Cla, ClaAddress, ForwardBundleResult, Segment, Sink};
+use dtnpm_cla_mercury_arq::cscl::{
+    CSCL_VERSION, CsclFrame, CsclStreamDecoder, FRAME_TYPE_HELLO, encode_frame, encode_raw_envelope,
+};
+use dtnpm_cla_mercury_arq::{Config, CsclConfig, MercuryCla, PeerEntry};
+use hardy_bpa::cla::{
+    Acceptance, Cla, ClaAddress, ForwardBundleResult, Segment, Sink, TransferOutcome,
+};
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
 use hardy_bpv7::eid::NodeId;
@@ -15,6 +21,19 @@ use hardy_bpv7::eid::NodeId;
 struct MockSink {
     received_bundles: Arc<Mutex<Vec<Bytes>>>,
     active_peers: Arc<Mutex<Vec<ClaAddress>>>,
+    transfer_outcomes: Arc<Mutex<Vec<(Id, TransferOutcome)>>>,
+    refuse_dispatch: Arc<AtomicBool>,
+}
+
+impl MockSink {
+    fn new() -> Self {
+        Self {
+            received_bundles: Arc::new(Mutex::new(Vec::new())),
+            active_peers: Arc::new(Mutex::new(Vec::new())),
+            transfer_outcomes: Arc::new(Mutex::new(Vec::new())),
+            refuse_dispatch: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 #[hardy_bpa::async_trait]
@@ -26,7 +45,10 @@ impl Sink for MockSink {
         address: ClaAddress,
         _node_ids: &[NodeId],
     ) -> hardy_bpa::cla::Result<bool> {
-        self.active_peers.lock().await.push(address);
+        let mut peers = self.active_peers.lock().await;
+        if !peers.contains(&address) {
+            peers.push(address);
+        }
         Ok(true)
     }
 
@@ -51,29 +73,49 @@ impl Sink for MockSink {
                 }
             }
         }
+        if self.refuse_dispatch.load(Ordering::SeqCst) {
+            return Ok(Acceptance::Refused);
+        }
         self.received_bundles.lock().await.push(Bytes::from(data));
         Ok(Acceptance::Accepted)
     }
 
     async fn transfer_outcome(
         &self,
-        _bundle: &Id,
-        _outcome: hardy_bpa::cla::TransferOutcome,
+        bundle: &Id,
+        outcome: TransferOutcome,
     ) -> hardy_bpa::cla::Result<()> {
+        self.transfer_outcomes
+            .lock()
+            .await
+            .push((bundle.clone(), outcome));
         Ok(())
     }
 }
 
+async fn read_next_cscl_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    decoder: &mut CsclStreamDecoder,
+) -> CsclFrame {
+    let mut buf = [0u8; 512];
+    loop {
+        let n = reader.read(&mut buf).await.unwrap();
+        assert!(n > 0, "unexpected EOF while waiting for CSCL frame");
+        let frames = decoder.push_bytes(&buf[..n]);
+        if let Some(frame) = frames.into_iter().next() {
+            return frame;
+        }
+    }
+}
+
 #[tokio::test]
-async fn test_mock_mercury_session_lifecycle() {
-    // Bind mock Mercury control and data ports
+async fn test_mock_mercury_cscl_session_lifecycle_and_dedup() {
     let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
     let ctl_addr = ctl_listener.local_addr().unwrap();
     let data_addr = data_listener.local_addr().unwrap();
 
-    // Spawn mock Mercury server task
     tokio::spawn(async move {
         let (ctl_sock, _) = ctl_listener.accept().await.unwrap();
         let (mut data_sock, _) = data_listener.accept().await.unwrap();
@@ -98,7 +140,6 @@ async fn test_mock_mercury_session_lifecycle() {
             String::from_utf8_lossy(&buf).trim().to_string()
         }
 
-        // Read startup commands
         let mut mycall = false;
         let mut listen = false;
         while !mycall || !listen {
@@ -114,7 +155,6 @@ async fn test_mock_mercury_session_lifecycle() {
             }
         }
 
-        // Wait for CONNECT STATA STATB
         let conn_cmd = read_ctl_line(&mut reader).await;
         assert!(conn_cmd.contains("CONNECT STATA STATB"), "got {conn_cmd}");
         ctl_w.write_all(b"OK\r").await.unwrap();
@@ -123,20 +163,66 @@ async fn test_mock_mercury_session_lifecycle() {
             .await
             .unwrap();
 
-        // Read framed bundle from data socket: 4 bytes len + payload
-        let mut len_buf = [0u8; 4];
-        data_sock.read_exact(&mut len_buf).await.unwrap();
-        let len = u32::from_be_bytes(len_buf) as usize;
-        let mut payload = vec![0u8; len];
-        data_sock.read_exact(&mut payload).await.unwrap();
-        assert_eq!(&payload, b"Hello from STATA bundle!");
+        let mut decoder = CsclStreamDecoder::new(2048);
 
-        // Send reverse bundle from mock STATB: 4 bytes len + payload
-        let reply_payload = b"Hello from STATB response bundle!";
-        let mut reply_frame = Vec::new();
-        reply_frame.extend_from_slice(&(reply_payload.len() as u32).to_be_bytes());
-        reply_frame.extend_from_slice(reply_payload);
-        data_sock.write_all(&reply_frame).await.unwrap();
+        // Expect FRAME_HELLO on connect
+        let hello = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(
+            hello,
+            CsclFrame::Hello {
+                version: CSCL_VERSION,
+                reply_req: true,
+                local_mru: 2048,
+                node_eid: Some("dtn://stata/".to_string()),
+            }
+        );
+
+        // Reply with STATB's FRAME_HELLO
+        let peer_hello = encode_frame(&CsclFrame::Hello {
+            version: CSCL_VERSION,
+            reply_req: false,
+            local_mru: 2048,
+            node_eid: Some("dtn://statb/".to_string()),
+        });
+        data_sock.write_all(&peer_hello).await.unwrap();
+
+        // Read outbound FRAME_DATA with ACK_REQ=1 and acknowledge it
+        let frame = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        let CsclFrame::Data {
+            ack_req,
+            seq,
+            payload,
+        } = frame
+        else {
+            panic!("expected FRAME_DATA, got {frame:?}");
+        };
+        assert!(ack_req);
+        assert_eq!(&payload[..], b"Hello from STATA bundle!");
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Ack { seq }))
+            .await
+            .unwrap();
+
+        // Send reverse FRAME_DATA (seq=7) and expect FRAME_ACK(seq=7)
+        let rev = encode_frame(&CsclFrame::Data {
+            ack_req: true,
+            seq: 7,
+            payload: Bytes::from_static(b"Hello from STATB response bundle!"),
+        });
+        data_sock.write_all(&rev).await.unwrap();
+        let ack = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(ack, CsclFrame::Ack { seq: 7 });
+
+        // Retransmit duplicate seq=7 -> must re-emit FRAME_ACK(7) without duplicate dispatch
+        data_sock.write_all(&rev).await.unwrap();
+        let ack_dup = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(ack_dup, CsclFrame::Ack { seq: 7 });
+
+        // Send new FRAME_HELLO -> clears duplicate cache, so seq=7 is accepted again
+        data_sock.write_all(&peer_hello).await.unwrap();
+        data_sock.write_all(&rev).await.unwrap();
+        let ack_after_hello = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(ack_after_hello, CsclFrame::Ack { seq: 7 });
 
         // Wait for DISCONNECT
         let disc_cmd = read_ctl_line(&mut reader).await;
@@ -144,7 +230,6 @@ async fn test_mock_mercury_session_lifecycle() {
         ctl_w.write_all(b"OK\r").await.unwrap();
         ctl_w.write_all(b"DISCONNECTED\r").await.unwrap();
 
-        // Keep sockets open until client disconnects
         let mut dummy = [0u8; 1];
         let _ = reader.read(&mut dummy).await;
     });
@@ -162,33 +247,25 @@ async fn test_mock_mercury_session_lifecycle() {
             callsign: "STATB".into(),
             node_id: Some("dtn://statb/".parse().unwrap()),
         }],
+        cscl: CsclConfig::default(),
     };
 
     let cla = MercuryCla::new(config);
-    let received_bundles = Arc::new(Mutex::new(Vec::new()));
-    let active_peers = Arc::new(Mutex::new(Vec::new()));
+    let sink = MockSink::new();
+    let received_bundles = sink.received_bundles.clone();
+    let active_peers = sink.active_peers.clone();
+    let transfer_outcomes = sink.transfer_outcomes.clone();
 
-    let sink = Box::new(MockSink {
-        received_bundles: received_bundles.clone(),
-        active_peers: active_peers.clone(),
-    });
+    let local_node: NodeId = "dtn://stata/".parse().unwrap();
+    cla.on_register(Box::new(sink), &[local_node], None).await;
 
-    cla.on_register(sink, &[], None).await;
-
-    // Connect to peer
     tokio::time::sleep(Duration::from_millis(100)).await;
     cla.connect_peer("STATB", None)
         .await
         .expect("connect succeeds");
     assert!(cla.is_connected().await);
+    assert_eq!(active_peers.lock().await.len(), 1);
 
-    // Verify peer was registered with sink
-    {
-        let peers = active_peers.lock().await;
-        assert_eq!(peers.len(), 1);
-    }
-
-    // Forward bundle
     let bundle_data = Bytes::from_static(b"Hello from STATA bundle!");
     let bundle_len = bundle_data.len() as u64;
     let mut stream = bundle_data;
@@ -203,32 +280,32 @@ async fn test_mock_mercury_session_lifecycle() {
         .forward(None, &peer_addr, &bundle_id, bundle_len, &mut stream)
         .await
         .unwrap();
-    assert!(matches!(res, ForwardBundleResult::Sent));
+    assert!(matches!(res, ForwardBundleResult::Accepted));
 
-    // Wait for reverse bundle to be received
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let outcomes = transfer_outcomes.lock().await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].1, TransferOutcome::Completed);
+    }
     {
         let rx = received_bundles.lock().await;
-        assert_eq!(rx.len(), 1);
+        // First dispatch + post-HELLO dispatch = 2 (duplicate before HELLO was suppressed)
+        assert_eq!(rx.len(), 2);
         assert_eq!(&rx[0][..], b"Hello from STATB response bundle!");
+        assert_eq!(&rx[1][..], b"Hello from STATB response bundle!");
     }
 
-    // Disconnect
     cla.disconnect().await.expect("disconnect succeeds");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!cla.is_connected().await);
-
-    // Verify peer removed from sink
-    {
-        let peers = active_peers.lock().await;
-        assert_eq!(peers.len(), 0);
-    }
+    assert_eq!(active_peers.lock().await.len(), 0);
 
     cla.on_unregister().await;
 }
 
 #[tokio::test]
-async fn test_forward_verifies_destination_and_max_frame_size() {
+async fn test_forward_verifies_destination_and_dynamic_mru() {
     let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ctl_addr = ctl_listener.local_addr().unwrap();
     let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -238,7 +315,7 @@ async fn test_forward_verifies_destination_and_max_frame_size() {
         let (ctl_sock, _) = ctl_listener.accept().await.unwrap();
         let (data_sock, _) = data_listener.accept().await.unwrap();
         let (mut ctl_r, mut ctl_w) = ctl_sock.into_split();
-        let (mut data_r, _data_w) = data_sock.into_split();
+        let (mut data_r, mut data_w) = data_sock.into_split();
 
         let mut buf = [0u8; 512];
         let mut cmd_buf = String::new();
@@ -254,8 +331,17 @@ async fn test_forward_verifies_destination_and_max_frame_size() {
                 break;
             }
         }
+        // Advertise a tight Peer MRU = 128 bytes
+        let peer_hello = encode_frame(&CsclFrame::Hello {
+            version: CSCL_VERSION,
+            reply_req: false,
+            local_mru: 128,
+            node_eid: None,
+        });
+        data_w.write_all(&peer_hello).await.unwrap();
+
         let mut drain = [0u8; 64];
-        let _ = data_r.read(&mut drain).await;
+        while data_r.read(&mut drain).await.unwrap_or(0) > 0 {}
     });
 
     let config = Config {
@@ -268,18 +354,15 @@ async fn test_forward_verifies_destination_and_max_frame_size() {
         grace_period: Some(Duration::from_secs(5)),
         idle_timeout: None,
         peers: Vec::new(),
+        cscl: CsclConfig::default(),
     };
     let cla = MercuryCla::new(config);
-    let sink = Box::new(MockSink {
-        received_bundles: Arc::new(Mutex::new(Vec::new())),
-        active_peers: Arc::new(Mutex::new(Vec::new())),
-    });
-    cla.on_register(sink, &[], None).await;
+    cla.on_register(Box::new(MockSink::new()), &[], None).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     cla.connect_peer("STATB", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // Forwarding to a mismatched callsign must return NoNeighbour
     let wrong_peer = dtnpm_cla_mercury_arq::callsign_to_cla_address("STATC");
     let bundle_id = Id {
         source: "dtn://stata/".parse().unwrap(),
@@ -300,22 +383,264 @@ async fn test_forward_verifies_destination_and_max_frame_size() {
         .unwrap();
     assert!(matches!(res, ForwardBundleResult::NoNeighbour));
 
-    // Forwarding larger than MAX_MERCURY_FRAME must fail with PayloadTooLarge before buffering
+    // Exceeds local_mru (2048) -> PayloadTooLarge before buffering
     let peer_b = dtnpm_cla_mercury_arq::callsign_to_cla_address("STATB");
     let mut empty = Bytes::new();
-    let too_big = (dtnpm_cla_mercury_arq::MAX_MERCURY_FRAME as u64) + 1;
-    let Err(err) = cla
-        .forward(None, &peer_b, &bundle_id, too_big, &mut empty)
+    let too_big_local = 2049u64;
+    let Err(err_local) = cla
+        .forward(None, &peer_b, &bundle_id, too_big_local, &mut empty)
         .await
     else {
-        panic!("expected PayloadTooLarge error for oversized frame");
+        panic!("expected PayloadTooLarge for > local_mru");
     };
     assert!(matches!(
-        err,
-        hardy_bpa::cla::Error::PayloadTooLarge { size, max }
-            if size == too_big && max == dtnpm_cla_mercury_arq::MAX_MERCURY_FRAME as u64
+        err_local,
+        hardy_bpa::cla::Error::PayloadTooLarge {
+            size: 2049,
+            max: 2048
+        }
     ));
 
+    // Exceeds peer-advertised MRU (128) -> PayloadTooLarge with max = 128
+    let payload_200 = Bytes::from(vec![0x42; 200]);
+    let mut stream_200 = payload_200;
+    let Err(err_peer) = cla
+        .forward(None, &peer_b, &bundle_id, 200, &mut stream_200)
+        .await
+    else {
+        panic!("expected PayloadTooLarge for > peer_mru");
+    };
+    assert!(matches!(
+        err_peer,
+        hardy_bpa::cla::Error::PayloadTooLarge {
+            size: 200,
+            max: 128
+        }
+    ));
+
+    cla.on_unregister().await;
+}
+
+#[tokio::test]
+async fn test_cscl_backpressure_ping_pong_and_keepalive_fail() {
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_addr = ctl_listener.local_addr().unwrap();
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (ctl_sock, _) = ctl_listener.accept().await.unwrap();
+        let (mut data_sock, _) = data_listener.accept().await.unwrap();
+        let (mut ctl_r, mut ctl_w) = ctl_sock.into_split();
+
+        let mut buf = [0u8; 512];
+        let mut cmd_buf = String::new();
+        loop {
+            let n = ctl_r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            cmd_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if cmd_buf.contains("CONNECT STATA STATB") {
+                cmd_buf.clear();
+                ctl_w.write_all(b"CONNECTED STATA STATB\r").await.unwrap();
+                break;
+            }
+        }
+
+        let mut decoder = CsclStreamDecoder::new(2048);
+        let _hello = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+
+        // Send PING -> expect PONG with matching nonce
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Ping { nonce: 0x4242 }))
+            .await
+            .unwrap();
+        let pong = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(pong, CsclFrame::Pong { nonce: 0x4242 });
+
+        // Send BACKPRESSURE(5000ms) so outbound DATA is held until BACKPRESSURE(0)
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Backpressure { pause_ms: 5000 }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Cancel backpressure -> DATA should now arrive immediately
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Backpressure { pause_ms: 0 }))
+            .await
+            .unwrap();
+
+        let data_frame = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert!(matches!(data_frame, CsclFrame::Data { ack_req: true, .. }));
+
+        // Ignore all upcoming keepalive PINGs; wait for CLA to issue DISCONNECT
+        let mut ctl_tail = String::new();
+        loop {
+            let n = ctl_r.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            ctl_tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if ctl_tail.contains("DISCONNECT") {
+                ctl_w.write_all(b"DISCONNECTED\r").await.unwrap();
+                break;
+            }
+        }
+    });
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig {
+            keepalive_idle: Some(Duration::from_millis(600)),
+            keepalive_max_retries: 2,
+            ack_rto: Duration::from_secs(30),
+            ..CsclConfig::default()
+        },
+    };
+
+    let cla = MercuryCla::new(config);
+    let sink = MockSink::new();
+    let outcomes = sink.transfer_outcomes.clone();
+    cla.on_register(Box::new(sink), &[], None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    cla.connect_peer("STATB", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let peer_b = dtnpm_cla_mercury_arq::callsign_to_cla_address("STATB");
+    let bundle_id = Id {
+        source: "dtn://stata/".parse().unwrap(),
+        timestamp: CreationTimestamp::now(),
+        fragment_info: None,
+    };
+    let payload = Bytes::from_static(b"held by backpressure then sent");
+    let mut stream = payload.clone();
+    let res = cla
+        .forward(None, &peer_b, &bundle_id, payload.len() as u64, &mut stream)
+        .await
+        .unwrap();
+    assert!(matches!(res, ForwardBundleResult::Accepted));
+
+    // Wait for keepalive retries to exhaust and tear down link
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!cla.is_connected().await);
+    let recorded = outcomes.lock().await;
+    assert!(
+        recorded
+            .iter()
+            .any(|(id, o)| id == &bundle_id && *o == TransferOutcome::Failed)
+    );
+
+    cla.on_unregister().await;
+}
+
+#[tokio::test]
+async fn test_cscl_refused_withholds_ack_and_unacked_returns_sent() {
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_addr = ctl_listener.local_addr().unwrap();
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (ctl_sock, _) = ctl_listener.accept().await.unwrap();
+        let (mut data_sock, _) = data_listener.accept().await.unwrap();
+        let (mut ctl_r, mut ctl_w) = ctl_sock.into_split();
+
+        let mut buf = [0u8; 512];
+        let mut cmd_buf = String::new();
+        loop {
+            let n = ctl_r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            cmd_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if cmd_buf.contains("CONNECT STATA STATB") {
+                cmd_buf.clear();
+                ctl_w.write_all(b"CONNECTED STATA STATB\r").await.unwrap();
+                break;
+            }
+        }
+
+        let mut decoder = CsclStreamDecoder::new(2048);
+        let _hello = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+
+        // Send inbound DATA(ack_req=true, seq=9) which MockSink will refuse
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Data {
+                ack_req: true,
+                seq: 9,
+                payload: Bytes::from_static(b"refuse me"),
+            }))
+            .await
+            .unwrap();
+
+        // Outbound unacknowledged DATA should have ack_req=false, seq=0
+        let out = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(
+            out,
+            CsclFrame::Data {
+                ack_req: false,
+                seq: 0,
+                payload: Bytes::from_static(b"best effort"),
+            }
+        );
+
+        // Wait briefly to confirm no FRAME_ACK(9) was emitted
+        let res = tokio::time::timeout(
+            Duration::from_millis(150),
+            read_next_cscl_frame(&mut data_sock, &mut decoder),
+        )
+        .await;
+        assert!(res.is_err(), "no FRAME_ACK should be emitted when refused");
+    });
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig {
+            ack_enabled: false,
+            ..CsclConfig::default()
+        },
+    };
+
+    let cla = MercuryCla::new(config);
+    let sink = MockSink::new();
+    sink.refuse_dispatch.store(true, Ordering::SeqCst);
+    cla.on_register(Box::new(sink), &[], None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cla.connect_peer("STATB", None).await.unwrap();
+
+    let peer_b = dtnpm_cla_mercury_arq::callsign_to_cla_address("STATB");
+    let bundle_id = Id {
+        source: "dtn://stata/".parse().unwrap(),
+        timestamp: CreationTimestamp::now(),
+        fragment_info: None,
+    };
+    let payload = Bytes::from_static(b"best effort");
+    let mut stream = payload.clone();
+    let res = cla
+        .forward(None, &peer_b, &bundle_id, payload.len() as u64, &mut stream)
+        .await
+        .unwrap();
+    assert!(matches!(res, ForwardBundleResult::Sent));
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
     cla.on_unregister().await;
 }
 
@@ -347,14 +672,10 @@ async fn test_wrong_and_connect_timeout_reset_state_and_tcp_drop_cleans_up() {
                     connect_attempt += 1;
                     match connect_attempt {
                         1 => {
-                            // 1st attempt: reply WRONG
                             ctl_w.write_all(b"WRONG\r").await.unwrap();
                         }
-                        2 => {
-                            // 2nd attempt: hang so connect_timeout fires and resets Connecting
-                        }
+                        2 => {}
                         _ => {
-                            // 3rd attempt: succeed, then drop TCP connection shortly after
                             ctl_w.write_all(b"CONNECTED STATA STATB\r").await.unwrap();
                             tokio::time::sleep(Duration::from_millis(120)).await;
                             return;
@@ -375,32 +696,26 @@ async fn test_wrong_and_connect_timeout_reset_state_and_tcp_drop_cleans_up() {
         grace_period: Some(Duration::from_secs(2)),
         idle_timeout: None,
         peers: Vec::new(),
+        cscl: CsclConfig::default(),
     };
 
     let cla = MercuryCla::new(config);
-    let active_peers = Arc::new(Mutex::new(Vec::new()));
-    let sink = Box::new(MockSink {
-        received_bundles: Arc::new(Mutex::new(Vec::new())),
-        active_peers: active_peers.clone(),
-    });
-    cla.on_register(sink, &[], None).await;
+    let sink = MockSink::new();
+    let active_peers = sink.active_peers.clone();
+    cla.on_register(Box::new(sink), &[], None).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // 1st attempt: WRONG must reject and reset Connecting back to Disconnected
     let err1 = cla.connect_peer("STATB", None).await.unwrap_err();
     assert!(matches!(err1, dtnpm_cla_mercury_arq::Error::Control(_)));
 
-    // 2nd attempt: hang until connect_timeout + idle tick resets Connecting back to Disconnected
     let err2 = cla.connect_peer("STATB", None).await.unwrap_err();
     assert!(matches!(err2, dtnpm_cla_mercury_arq::Error::Timeout));
     tokio::time::sleep(Duration::from_millis(550)).await;
 
-    // 3rd attempt: not stuck in Busy; connects cleanly!
     cla.connect_peer("STATB", None).await.unwrap();
     assert!(cla.is_connected().await);
     assert_eq!(active_peers.lock().await.len(), 1);
 
-    // Wait for TNC TCP drop -> session resets to Disconnected and active_peers is cleared
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(!cla.is_connected().await);
     assert_eq!(active_peers.lock().await.len(), 0);
@@ -431,7 +746,6 @@ async fn test_disconnect_times_out_within_five_seconds_on_stalled_tnc() {
             if cmd_buf.contains("CONNECT STATA STATB") {
                 cmd_buf.clear();
                 ctl_w.write_all(b"CONNECTED STATA STATB\r").await.unwrap();
-                // Intentionally keep sockets open and ignore DISCONNECT forever
                 while let Ok(n) = ctl_r.read(&mut buf).await {
                     if n == 0 {
                         break;
@@ -452,14 +766,11 @@ async fn test_disconnect_times_out_within_five_seconds_on_stalled_tnc() {
         grace_period: Some(Duration::from_secs(2)),
         idle_timeout: None,
         peers: Vec::new(),
+        cscl: CsclConfig::default(),
     };
 
     let cla = MercuryCla::new(config);
-    let sink = Box::new(MockSink {
-        received_bundles: Arc::new(Mutex::new(Vec::new())),
-        active_peers: Arc::new(Mutex::new(Vec::new())),
-    });
-    cla.on_register(sink, &[], None).await;
+    cla.on_register(Box::new(MockSink::new()), &[], None).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     cla.connect_peer("STATB", None).await.unwrap();
 
@@ -468,6 +779,344 @@ async fn test_disconnect_times_out_within_five_seconds_on_stalled_tnc() {
     let elapsed = start.elapsed();
     assert!(matches!(err, dtnpm_cla_mercury_arq::Error::Timeout));
     assert!(elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(7));
+
+    cla.on_unregister().await;
+}
+
+#[tokio::test]
+async fn test_cscl_rto_retransmission_backpressure_deferral_and_failure() {
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_addr = ctl_listener.local_addr().unwrap();
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (ctl_sock, _) = ctl_listener.accept().await.unwrap();
+        let (mut data_sock, _) = data_listener.accept().await.unwrap();
+        let (mut ctl_r, mut ctl_w) = ctl_sock.into_split();
+
+        let mut buf = [0u8; 512];
+        let mut cmd_buf = String::new();
+        loop {
+            let n = ctl_r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            cmd_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if cmd_buf.contains("CONNECT STATA STATB") {
+                cmd_buf.clear();
+                ctl_w.write_all(b"CONNECTED STATA STATB\r").await.unwrap();
+                break;
+            }
+        }
+
+        let mut decoder = CsclStreamDecoder::new(2048);
+        let _hello = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+
+        // Receive initial FRAME_DATA(seq)
+        let first = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        let CsclFrame::Data {
+            ack_req: true,
+            seq: first_seq,
+            payload: first_payload,
+        } = first
+        else {
+            panic!("expected initial FRAME_DATA, got {first:?}");
+        };
+
+        // Immediately send BACKPRESSURE(1200ms) -> RTO (600ms) MUST be deferred during pause
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Backpressure { pause_ms: 1200 }))
+            .await
+            .unwrap();
+
+        let during_bp = tokio::time::timeout(
+            Duration::from_millis(900),
+            read_next_cscl_frame(&mut data_sock, &mut decoder),
+        )
+        .await;
+        assert!(
+            during_bp.is_err(),
+            "RTO retransmission must be deferred while backpressure is active"
+        );
+
+        // After backpressure expires, expect 2 retransmissions with identical seq and payload
+        for _ in 0..2 {
+            let retry = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+            assert_eq!(
+                retry,
+                CsclFrame::Data {
+                    ack_req: true,
+                    seq: first_seq,
+                    payload: first_payload.clone(),
+                }
+            );
+        }
+
+        let mut drain = [0u8; 64];
+        while data_sock.read(&mut drain).await.unwrap_or(0) > 0 {}
+    });
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig {
+            ack_enabled: true,
+            ack_rto: Duration::from_millis(600),
+            ack_max_retries: 2,
+            keepalive_idle: None,
+            ..CsclConfig::default()
+        },
+    };
+
+    let cla = MercuryCla::new(config);
+    let sink = MockSink::new();
+    let outcomes = sink.transfer_outcomes.clone();
+    cla.on_register(Box::new(sink), &[], None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cla.connect_peer("STATB", None).await.unwrap();
+
+    let peer_b = dtnpm_cla_mercury_arq::callsign_to_cla_address("STATB");
+    let bundle_id = Id {
+        source: "dtn://stata/".parse().unwrap(),
+        timestamp: CreationTimestamp::now(),
+        fragment_info: None,
+    };
+    let payload = Bytes::from_static(b"rto retry payload");
+    let mut stream = payload.clone();
+    let res = cla
+        .forward(None, &peer_b, &bundle_id, payload.len() as u64, &mut stream)
+        .await
+        .unwrap();
+    assert!(matches!(res, ForwardBundleResult::Accepted));
+
+    // Wait for backpressure (1.2s) + 2 RTO retries + final expiry (500ms tick granularity)
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+
+    let snap = cla.telemetry_snapshot().await;
+    assert_eq!(snap.cscl_retransmissions, 2);
+    let recorded = outcomes.lock().await;
+    assert!(
+        recorded
+            .iter()
+            .any(|(id, o)| id == &bundle_id && *o == TransferOutcome::Failed)
+    );
+
+    cla.on_unregister().await;
+}
+
+#[tokio::test]
+async fn test_cscl_half_duplex_keepalive_gated_by_ptt_and_buffer() {
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_addr = ctl_listener.local_addr().unwrap();
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+
+    let ping_received = Arc::new(AtomicBool::new(false));
+    let ping_received_srv = ping_received.clone();
+
+    tokio::spawn(async move {
+        let (ctl_sock, _) = ctl_listener.accept().await.unwrap();
+        let (mut data_sock, _) = data_listener.accept().await.unwrap();
+        let (mut ctl_r, mut ctl_w) = ctl_sock.into_split();
+
+        let mut buf = [0u8; 512];
+        let mut cmd_buf = String::new();
+        loop {
+            let n = ctl_r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            cmd_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if cmd_buf.contains("CONNECT STATA STATB") {
+                cmd_buf.clear();
+                ctl_w.write_all(b"CONNECTED STATA STATB\r").await.unwrap();
+                break;
+            }
+        }
+
+        let mut decoder = CsclStreamDecoder::new(2048);
+        let _hello = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+
+        // Assert PTT ON + BUFFER 512 -> keepalive_idle (600ms) must NOT fire for 1.8s
+        ctl_w.write_all(b"PTT ON\rBUFFER 512\r").await.unwrap();
+        let while_tx = tokio::time::timeout(
+            Duration::from_millis(1800),
+            read_next_cscl_frame(&mut data_sock, &mut decoder),
+        )
+        .await;
+        assert!(
+            while_tx.is_err(),
+            "FRAME_PING must be deferred while PTT is active or modem buffer > 0"
+        );
+
+        // Clear PTT and BUFFER -> FRAME_PING should now be emitted
+        ctl_w.write_all(b"PTT OFF\rBUFFER 0\r").await.unwrap();
+        let frame = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        if let CsclFrame::Ping { nonce } = frame {
+            ping_received_srv.store(true, Ordering::SeqCst);
+            data_sock
+                .write_all(&encode_frame(&CsclFrame::Pong { nonce }))
+                .await
+                .unwrap();
+        } else {
+            panic!("expected FRAME_PING after PTT OFF, got {frame:?}");
+        }
+
+        let mut drain = [0u8; 64];
+        while data_sock.read(&mut drain).await.unwrap_or(0) > 0 {}
+    });
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig {
+            keepalive_idle: Some(Duration::from_millis(600)),
+            keepalive_max_retries: 2,
+            ..CsclConfig::default()
+        },
+    };
+
+    let cla = MercuryCla::new(config);
+    cla.on_register(Box::new(MockSink::new()), &[], None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cla.connect_peer("STATB", None).await.unwrap();
+
+    // Wait through PTT ON window + PTT OFF PING/PONG exchange
+    tokio::time::sleep(Duration::from_millis(2800)).await;
+    assert!(ping_received.load(Ordering::SeqCst));
+    assert!(cla.is_connected().await);
+
+    cla.on_unregister().await;
+}
+
+#[tokio::test]
+async fn test_cscl_hello_reply_cooldown_and_invalid_eid_preserves_state() {
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_addr = ctl_listener.local_addr().unwrap();
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (ctl_sock, _) = ctl_listener.accept().await.unwrap();
+        let (mut data_sock, _) = data_listener.accept().await.unwrap();
+        let (mut ctl_r, mut ctl_w) = ctl_sock.into_split();
+
+        let mut buf = [0u8; 512];
+        let mut cmd_buf = String::new();
+        loop {
+            let n = ctl_r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            cmd_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if cmd_buf.contains("CONNECT STATA STATB") {
+                cmd_buf.clear();
+                ctl_w.write_all(b"CONNECTED STATA STATB\r").await.unwrap();
+                break;
+            }
+        }
+
+        let mut decoder = CsclStreamDecoder::new(2048);
+        let initial_hello = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert!(matches!(
+            initial_hello,
+            CsclFrame::Hello {
+                reply_req: true,
+                ..
+            }
+        ));
+
+        // Peer sends FRAME_HELLO(REPLY_REQ=1, MRU=1024) immediately -> within 10s cooldown,
+        // CLA must update peer_mru=1024 and MUST NOT echo a redundant FRAME_HELLO(REPLY_REQ=0)
+        data_sock
+            .write_all(&encode_frame(&CsclFrame::Hello {
+                version: CSCL_VERSION,
+                reply_req: true,
+                local_mru: 1024,
+                node_eid: Some("dtn://statb/".to_string()),
+            }))
+            .await
+            .unwrap();
+
+        let echo_check = tokio::time::timeout(
+            Duration::from_millis(200),
+            read_next_cscl_frame(&mut data_sock, &mut decoder),
+        )
+        .await;
+        assert!(
+            echo_check.is_err(),
+            "cooldown must suppress redundant FRAME_HELLO reply"
+        );
+
+        // Send DATA(seq=5) -> expect ACK(5)
+        let data5 = encode_frame(&CsclFrame::Data {
+            ack_req: true,
+            seq: 5,
+            payload: Bytes::from_static(b"seq5 payload"),
+        });
+        data_sock.write_all(&data5).await.unwrap();
+        let ack5 = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(ack5, CsclFrame::Ack { seq: 5 });
+
+        // Send malformed FRAME_HELLO with invalid BPv7 EID URI and MRU=512:
+        // must be silently discarded without modifying peer_mru or clearing dedup cache!
+        let bad_hello = encode_raw_envelope(
+            FRAME_TYPE_HELLO,
+            &[&[0x01, 0x80, 15, 0x02, 0x00][..], b"not-a-valid-eid"].concat(),
+        );
+        data_sock.write_all(&bad_hello).await.unwrap();
+
+        // Re-send DATA(seq=5) -> must still be deduplicated (re-ACKed without 2nd dispatch)
+        data_sock.write_all(&data5).await.unwrap();
+        let ack5_dup = read_next_cscl_frame(&mut data_sock, &mut decoder).await;
+        assert_eq!(ack5_dup, CsclFrame::Ack { seq: 5 });
+
+        let mut drain = [0u8; 64];
+        while data_sock.read(&mut drain).await.unwrap_or(0) > 0 {}
+    });
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig {
+            keepalive_idle: None,
+            ..CsclConfig::default()
+        },
+    };
+
+    let cla = MercuryCla::new(config);
+    let sink = MockSink::new();
+    let received_bundles = sink.received_bundles.clone();
+    cla.on_register(Box::new(sink), &[], None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cla.connect_peer("STATB", None).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let snap = cla.telemetry_snapshot().await;
+    assert_eq!(snap.peer_mru, Some(1024));
+    assert_eq!(received_bundles.lock().await.len(), 1);
 
     cla.on_unregister().await;
 }

@@ -1,0 +1,28 @@
+[package]
+name = "dtnpm-cla-mercury-arq-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+dtnpm-cla-mercury-arq = { path = "..", default-features = false }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "cscl_valid_envelope"
+path = "fuzz_targets/cscl_valid_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cscl_raw_stream"
+path = "fuzz_targets/cscl_raw_stream.rs"
+test = false
+doc = false
+bench = false

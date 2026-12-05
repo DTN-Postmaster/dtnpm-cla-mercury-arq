@@ -1,10 +1,12 @@
-//! Mercury TNC ARQ driver managing TCP control and data sockets.
+//! Mercury TNC ARQ driver managing TCP control and CSCL-framed data sockets.
 
-use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -12,17 +14,29 @@ use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, trace, warn};
 
 use hardy_async::TaskPool;
-use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink};
+use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink, TransferOutcome};
+use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 
 use crate::config::{Config, PeerEntry, is_valid_callsign, normalize_callsign};
+use crate::cscl::{CSCL_VERSION, CsclDecoderStats, CsclFrame, CsclStreamDecoder, encode_frame};
 use crate::error::{Error, Result};
 
-/// Maximum bundle frame length permitted over the Mercury ARQ data socket (16 MiB).
-pub const MAX_MERCURY_FRAME: usize = 16 * 1024 * 1024;
+/// Maximum bundle frame length permitted by CSCL (`uint16` MRU max = 65,535 octets).
+pub const MAX_MERCURY_FRAME: usize = u16::MAX as usize;
 
 /// Maximum number of dynamic peer callsign entries retained in memory.
 const MAX_PEERS: usize = 256;
+
+/// Maximum number of outbound bundles queued per active CSCL session.
+const MAX_TX_QUEUE: usize = 64;
+
+/// Maximum concurrent inbound bundle dispatches before emitting `FRAME_BACKPRESSURE`.
+const MAX_INBOUND_DISPATCHES: usize = 16;
+const BACKPRESSURE_HIGH_WATER: usize = 12;
+
+/// Cooldown before answering a duplicate `FRAME_HELLO(REPLY_REQ=1)` on the same session.
+const HELLO_REPLY_COOLDOWN: Duration = Duration::from_secs(10);
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,6 +65,7 @@ pub struct MercuryDriverSnapshot {
     pub tnc_connected: bool,
     pub connected_peer: Option<String>,
     pub connecting_peer: Option<String>,
+    pub peer_mru: Option<u16>,
     pub snr_db: Option<f32>,
     pub ptt_tx: bool,
     pub phy_rate_bps: Option<u32>,
@@ -58,6 +73,10 @@ pub struct MercuryDriverSnapshot {
     pub tx_frames: u64,
     pub rx_frames: u64,
     pub retries: u32,
+    pub cscl_crc_errors: u64,
+    pub cscl_acks_rx: u64,
+    pub cscl_retransmissions: u64,
+    pub backpressure_active: bool,
     pub last_error: Option<String>,
     pub updated_at_ms: u64,
 }
@@ -81,6 +100,7 @@ pub enum DriverCommand {
     },
     /// Forward a bundle across the active data socket to a specific callsign.
     ForwardBundle {
+        bundle_id: Id,
         target_callsign: String,
         data: Bytes,
         reply: oneshot::Sender<Result<ForwardBundleResult>>,
@@ -93,27 +113,110 @@ pub enum DriverCommand {
     Shutdown,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
+enum DataRxEvent {
+    Activity,
+    Frame(CsclFrame),
+    Stats(CsclDecoderStats),
+}
+
+#[derive(Debug)]
+struct InFlightBundle {
+    bundle_id: Id,
+    seq: u8,
+    payload: Bytes,
+    sent_at: Instant,
+    retries: u8,
+}
+
+#[derive(Debug)]
+struct QueuedBundle {
+    bundle_id: Id,
+    payload: Bytes,
+    ack_req: bool,
+}
+
+#[derive(Debug)]
+struct CsclSession {
+    peer_mru: Option<u16>,
+    hello_sent_at: Option<Instant>,
+    tx_seq: u8,
+    in_flight: Option<InFlightBundle>,
+    tx_queue: VecDeque<QueuedBundle>,
+    last_acked_rx_seq: Option<u8>,
+    backpressure_until: Option<Instant>,
+    last_rx_activity: Instant,
+    ping_pending: Option<(u16, Instant)>,
+    ping_retries: u8,
+    next_ping_nonce: u16,
+    pending_dispatches: usize,
+}
+
+impl CsclSession {
+    fn new() -> Self {
+        let seed = RandomState::new().hash_one(Instant::now());
+        Self {
+            peer_mru: None,
+            hello_sent_at: None,
+            tx_seq: (seed as u8) & 0x7F,
+            in_flight: None,
+            tx_queue: VecDeque::new(),
+            last_acked_rx_seq: None,
+            backpressure_until: None,
+            last_rx_activity: Instant::now(),
+            ping_pending: None,
+            ping_retries: 0,
+            next_ping_nonce: ((seed >> 16) as u16) | 1,
+            pending_dispatches: 0,
+        }
+    }
+
+    fn is_backpressured(&self, now: Instant) -> bool {
+        self.backpressure_until.is_some_and(|until| now < until)
+    }
+
+    fn next_nonce(&mut self) -> u16 {
+        let nonce = self.next_ping_nonce;
+        self.next_ping_nonce = self.next_ping_nonce.wrapping_add(1);
+        nonce
+    }
+}
+
+#[derive(Debug)]
 enum SessionState {
     Disconnected,
     Connecting {
         peer_callsign: String,
-        peer_node_id: NodeId,
         entered_at: Instant,
     },
     Connected {
         peer_callsign: String,
         peer_node_id: NodeId,
-        connected_at: Instant,
         last_activity: Instant,
+        cscl: Box<CsclSession>,
     },
     Disconnecting {
         entered_at: Instant,
     },
 }
 
+impl PartialEq for SessionState {
+    fn eq(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Disconnected, Self::Disconnected)
+                | (Self::Connecting { .. }, Self::Connecting { .. })
+                | (Self::Connected { .. }, Self::Connected { .. })
+                | (Self::Disconnecting { .. }, Self::Disconnecting { .. })
+        )
+    }
+}
+
+impl Eq for SessionState {}
+
 pub struct Driver {
     config: Config,
+    local_node_id: Option<NodeId>,
     sink: Arc<dyn Sink>,
     tasks: Arc<TaskPool>,
     cmd_rx: mpsc::Receiver<DriverCommand>,
@@ -124,6 +227,7 @@ pub struct Driver {
 impl Driver {
     pub fn spawn(
         mut config: Config,
+        local_node_id: Option<NodeId>,
         sink: Arc<dyn Sink>,
         tasks: Arc<TaskPool>,
         cmd_rx: mpsc::Receiver<DriverCommand>,
@@ -159,6 +263,7 @@ impl Driver {
         }
         let driver = Self {
             config,
+            local_node_id,
             sink,
             tasks,
             cmd_rx,
@@ -208,16 +313,122 @@ impl Driver {
         }
     }
 
+    async fn fail_pending_transfers(&self, session: &mut SessionState) {
+        let SessionState::Connected { cscl, .. } = session else {
+            return;
+        };
+        if let Some(flight) = cscl.in_flight.take() {
+            let _ = self
+                .sink
+                .transfer_outcome(&flight.bundle_id, TransferOutcome::Failed)
+                .await;
+        }
+        while let Some(queued) = cscl.tx_queue.pop_front() {
+            if queued.ack_req {
+                let _ = self
+                    .sink
+                    .transfer_outcome(&queued.bundle_id, TransferOutcome::Failed)
+                    .await;
+            }
+        }
+    }
+
+    fn update_telemetry(&self, f: impl FnOnce(&mut MercuryDriverSnapshot)) {
+        let mut snap = self.telemetry_tx.borrow().clone();
+        f(&mut snap);
+        snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+        let _ = self.telemetry_tx.send(snap);
+    }
+
+    fn build_hello_wire(&self, reply_req: bool, prepend_flush_zero: bool) -> Bytes {
+        let frame = CsclFrame::Hello {
+            version: CSCL_VERSION,
+            reply_req,
+            local_mru: self.config.cscl.effective_local_mru(),
+            node_eid: self.local_node_id.as_ref().map(ToString::to_string),
+        };
+        let encoded = encode_frame(&frame);
+        if prepend_flush_zero {
+            let mut buf = BytesMut::with_capacity(1 + encoded.len());
+            buf.put_u8(0x00);
+            buf.extend_from_slice(&encoded);
+            buf.freeze()
+        } else {
+            encoded
+        }
+    }
+
+    async fn try_flush_tx(
+        &self,
+        cscl: &mut CsclSession,
+        data_frame_tx: &mpsc::Sender<Bytes>,
+    ) -> bool {
+        let now = Instant::now();
+        if cscl.is_backpressured(now) {
+            return true;
+        }
+        while let Some(front) = cscl.tx_queue.front() {
+            if front.ack_req {
+                if cscl.in_flight.is_some() {
+                    break;
+                }
+                let Some(item) = cscl.tx_queue.pop_front() else {
+                    break;
+                };
+                let seq = cscl.tx_seq;
+                cscl.tx_seq = (cscl.tx_seq.wrapping_add(1)) & 0x7F;
+                let wire = encode_frame(&CsclFrame::Data {
+                    ack_req: true,
+                    seq,
+                    payload: item.payload.clone(),
+                });
+                if data_frame_tx.send(wire).await.is_err() {
+                    cscl.tx_queue.push_front(item);
+                    return false;
+                }
+                cscl.in_flight = Some(InFlightBundle {
+                    bundle_id: item.bundle_id,
+                    seq,
+                    payload: item.payload,
+                    sent_at: now,
+                    retries: 0,
+                });
+                self.update_telemetry(|s| {
+                    s.tx_frames = s.tx_frames.saturating_add(1);
+                });
+                break;
+            } else {
+                let Some(item) = cscl.tx_queue.pop_front() else {
+                    break;
+                };
+                let wire = encode_frame(&CsclFrame::Data {
+                    ack_req: false,
+                    seq: 0,
+                    payload: item.payload,
+                });
+                if data_frame_tx.send(wire).await.is_err() {
+                    return false;
+                }
+                self.update_telemetry(|s| {
+                    s.tx_frames = s.tx_frames.saturating_add(1);
+                });
+            }
+        }
+        true
+    }
+
     async fn run(mut self) {
         info!(
-            "starting Mercury ARQ CLA driver (mycall={}, ctl={}, data={})",
-            self.config.my_callsign, self.config.control_addr, self.config.data_addr
+            "starting Mercury ARQ CLA driver (mycall={}, ctl={}, data={}, mru={})",
+            self.config.my_callsign,
+            self.config.control_addr,
+            self.config.data_addr,
+            self.config.cscl.effective_local_mru()
         );
 
         let mut connect_retry_delay = Duration::from_millis(500);
 
         'outer: loop {
-            // Connect to Mercury control and data ports
             let (mut ctl_stream, data_stream) = match self.connect_mercury_ports().await {
                 Ok(streams) => {
                     connect_retry_delay = Duration::from_millis(500);
@@ -228,165 +439,83 @@ impl Driver {
                         "failed to connect to Mercury TNC: {err}. Retrying in {:?}",
                         connect_retry_delay
                     );
-                    tokio::select! {
-                        _ = sleep(connect_retry_delay) => {
-                            connect_retry_delay = (connect_retry_delay * 2).min(Duration::from_secs(5));
-                            continue 'outer;
-                        }
-                        cmd = self.cmd_rx.recv() => {
-                            match cmd {
-                                Some(DriverCommand::Shutdown) | None => break 'outer,
-                                Some(DriverCommand::Connect { reply, .. }) => {
-                                    let _ = reply.send(Err(Error::Control("Mercury TNC offline".into())));
-                                }
-                                Some(DriverCommand::Disconnect { reply }) => {
-                                    let _ = reply.send(Ok(()));
-                                }
-                                Some(DriverCommand::Abort { reply }) => {
-                                    let _ = reply.send(Ok(()));
-                                }
-                                Some(DriverCommand::SendRawCommand { reply, .. }) => {
-                                    let _ = reply.send(Err(Error::Control("Mercury TNC offline".into())));
-                                }
-                                Some(DriverCommand::ForwardBundle { reply, .. }) => {
-                                    let _ = reply.send(Err(Error::Control("Mercury TNC offline".into())));
-                                }
-                                Some(DriverCommand::IsConnected { reply }) => {
-                                    let _ = reply.send(false);
-                                }
-                                Some(DriverCommand::RegisterPeer { peer }) => {
-                                    let _ = self.cache_peer(&peer.callsign, Some(peer.effective_node_id()));
-                                }
-                            }
-                            continue 'outer;
-                        }
+                    if !self
+                        .wait_offline_or_command(connect_retry_delay, "Mercury TNC offline")
+                        .await
+                    {
+                        break 'outer;
                     }
+                    connect_retry_delay = (connect_retry_delay * 2).min(Duration::from_secs(5));
+                    continue 'outer;
                 }
             };
 
-            // Initialize Mercury TNC mode
             if let Err(err) = self.init_mercury_tnc(&mut ctl_stream).await {
                 warn!(
                     "failed to initialize Mercury TNC via control port: {err}. Retrying in {:?}",
                     connect_retry_delay
                 );
-                tokio::select! {
-                    _ = sleep(connect_retry_delay) => {
-                        connect_retry_delay = (connect_retry_delay * 2).min(Duration::from_secs(5));
-                        continue 'outer;
-                    }
-                    cmd = self.cmd_rx.recv() => {
-                        match cmd {
-                            Some(DriverCommand::Shutdown) | None => break 'outer,
-                            Some(DriverCommand::Connect { reply, .. }) => {
-                                let _ = reply.send(Err(Error::Control("Mercury TNC init failed".into())));
-                            }
-                            Some(DriverCommand::Disconnect { reply }) => {
-                                let _ = reply.send(Ok(()));
-                            }
-                            Some(DriverCommand::Abort { reply }) => {
-                                let _ = reply.send(Ok(()));
-                            }
-                            Some(DriverCommand::SendRawCommand { reply, .. }) => {
-                                let _ = reply.send(Err(Error::Control("Mercury TNC init failed".into())));
-                            }
-                            Some(DriverCommand::ForwardBundle { reply, .. }) => {
-                                let _ = reply.send(Err(Error::Control("Mercury TNC init failed".into())));
-                            }
-                            Some(DriverCommand::IsConnected { reply }) => {
-                                let _ = reply.send(false);
-                            }
-                            Some(DriverCommand::RegisterPeer { peer }) => {
-                                let _ = self.cache_peer(&peer.callsign, Some(peer.effective_node_id()));
-                            }
-                        }
-                        continue 'outer;
-                    }
+                if !self
+                    .wait_offline_or_command(connect_retry_delay, "Mercury TNC init failed")
+                    .await
+                {
+                    break 'outer;
                 }
+                connect_retry_delay = (connect_retry_delay * 2).min(Duration::from_secs(5));
+                continue 'outer;
             }
 
-            info!("connected and initialized Mercury TNC control and data interfaces");
-            {
-                let mut snap = self.telemetry_tx.borrow().clone();
-                snap.tnc_connected = true;
-                snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                let _ = self.telemetry_tx.send(snap);
-            }
+            info!("connected and initialized Mercury TNC control and CSCL data interfaces");
+            self.update_telemetry(|s| {
+                s.tnc_connected = true;
+            });
 
             let (ctl_reader, mut ctl_writer) = ctl_stream.into_split();
-            let (data_reader, mut data_writer) = data_stream.into_split();
+            let (data_reader, data_writer) = data_stream.into_split();
 
             let mut session = SessionState::Disconnected;
             let mut pending_connect_reply: Option<oneshot::Sender<Result<()>>> = None;
             let mut pending_disconnect_reply: Option<oneshot::Sender<Result<()>>> = None;
 
-            let (data_rx_tx, mut data_rx_rx) = mpsc::channel::<Bytes>(64);
-            let (data_tx_tx, mut data_tx_rx) =
-                mpsc::channel::<(Bytes, oneshot::Sender<Result<ForwardBundleResult>>)>(64);
+            let (data_rx_tx, mut data_rx_rx) = mpsc::channel::<DataRxEvent>(64);
+            let (ctl_frame_tx, ctl_frame_rx) = mpsc::channel::<Bytes>(64);
+            let (data_frame_tx, data_frame_rx) = mpsc::channel::<Bytes>(64);
             let (ctl_line_tx, mut ctl_line_rx) = mpsc::channel::<String>(64);
+            let (dispatch_done_tx, mut dispatch_done_rx) =
+                mpsc::channel::<(Option<u8>, Acceptance)>(MAX_INBOUND_DISPATCHES * 2);
 
-            // Spawn background task to read CRLF lines from control socket
             let ctl_reader_task = tokio::spawn(Self::control_read_loop(ctl_reader, ctl_line_tx));
-            // Spawn background task to read length-prefixed bundles from data socket
-            let data_reader_task = tokio::spawn(Self::data_read_loop(data_reader, data_rx_tx));
-            // Spawn background task to write framed bundles to data socket
-            let data_writer_task = tokio::spawn(async move {
-                while let Some((bundle, reply)) = data_tx_rx.recv().await {
-                    let len = bundle.len() as u32;
-                    let mut frame = BytesMut::with_capacity(4 + bundle.len());
-                    frame.extend_from_slice(&len.to_be_bytes());
-                    frame.extend_from_slice(&bundle);
-                    match data_writer.write_all(&frame).await {
-                        Ok(()) => {
-                            let _ = reply.send(Ok(ForwardBundleResult::Sent));
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(Error::Io(e)));
-                            break;
-                        }
-                    }
-                }
-            });
+            let data_reader_task = tokio::spawn(Self::cscl_data_read_loop(
+                data_reader,
+                self.config.cscl.effective_local_mru(),
+                data_rx_tx,
+            ));
+            let data_writer_task = tokio::spawn(Self::cscl_data_writer_loop(
+                data_writer,
+                ctl_frame_rx,
+                data_frame_rx,
+            ));
 
             let mut idle_interval = tokio::time::interval(Duration::from_millis(500));
 
             'session_loop: loop {
                 tokio::select! {
                     _ = idle_interval.tick() => {
-                        match &session {
-                            SessionState::Connected { peer_callsign, last_activity, .. }
-                                if self.config.idle_timeout.is_some_and(|idle_to| last_activity.elapsed() >= idle_to) =>
-                            {
-                                info!("idle timeout reached for peer {peer_callsign}, issuing disconnect");
-                                self.remove_active_session_peer(&session).await;
-                                let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
-                                session = SessionState::Disconnecting { entered_at: Instant::now() };
-                            }
-                            SessionState::Connecting { peer_callsign, entered_at, .. } => {
-                                let connect_to = self.config.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
-                                if entered_at.elapsed() >= connect_to {
-                                    warn!("Mercury connect handshake to {peer_callsign} timed out after {connect_to:?}; resetting to Disconnected");
-                                    let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
-                                    session = SessionState::Disconnected;
-                                    if let Some(reply) = pending_connect_reply.take() {
-                                        let _ = reply.send(Err(Error::Timeout));
-                                    }
-                                }
-                            }
-                            SessionState::Disconnecting { entered_at }
-                                if entered_at.elapsed() >= DISCONNECT_TIMEOUT =>
-                            {
-                                warn!("Mercury disconnect handshake timed out after {DISCONNECT_TIMEOUT:?}; forcing Disconnected");
-                                session = SessionState::Disconnected;
-                                if let Some(reply) = pending_disconnect_reply.take() {
-                                    let _ = reply.send(Err(Error::Timeout));
-                                }
-                            }
-                            _ => {}
+                        if !self
+                            .handle_periodic_tick(
+                                &mut session,
+                                &mut ctl_writer,
+                                &ctl_frame_tx,
+                                &data_frame_tx,
+                                &mut pending_connect_reply,
+                                &mut pending_disconnect_reply,
+                            )
+                            .await
+                        {
+                            break 'session_loop;
                         }
                     }
 
-                    // Line received from Mercury control socket
                     line = ctl_line_rx.recv() => {
                         let Some(line) = line else {
                             warn!("Mercury control connection closed");
@@ -396,202 +525,101 @@ impl Driver {
                         self.handle_ctl_line(
                             &line,
                             &mut session,
+                            &ctl_frame_tx,
                             &mut pending_connect_reply,
                             &mut pending_disconnect_reply,
                         ).await;
                     }
 
-                    // Inbound bundle read from data socket
-                    bundle = data_rx_rx.recv() => {
-                        let Some(mut bundle) = bundle else {
+                    ev = data_rx_rx.recv() => {
+                        let Some(ev) = ev else {
                             warn!("Mercury data connection closed");
                             break 'session_loop;
                         };
-
-                        if let SessionState::Connected { ref peer_callsign, ref peer_node_id, ref mut last_activity, .. } = session {
-                            *last_activity = Instant::now();
-                            let peer_addr = callsign_to_cla_address(peer_callsign);
-                            let node_id = peer_node_id.clone();
-                            let sink = self.sink.clone();
-                            self.tasks.spawn(async move {
-                                debug!("delivering received bundle ({} bytes) from peer {node_id}", bundle.len());
-                                match sink.dispatch(Some(&node_id), Some(&peer_addr), &mut bundle).await {
-                                    Ok(Acceptance::Accepted) => {}
-                                    Ok(Acceptance::Refused) => {
-                                        warn!("bundle from {node_id} refused by BPA");
-                                    }
-                                    Err(err) => {
-                                        error!("dispatch to BPA failed: {err}");
-                                    }
+                        match ev {
+                            DataRxEvent::Activity => {
+                                if let SessionState::Connected { ref mut last_activity, ref mut cscl, .. } = session {
+                                    let now = Instant::now();
+                                    *last_activity = now;
+                                    cscl.last_rx_activity = now;
                                 }
-                            });
-                        } else {
-                            warn!("received data packet while session not connected; dropping");
+                            }
+                            DataRxEvent::Stats(stats) => {
+                                self.update_telemetry(|s| {
+                                    s.cscl_crc_errors = stats.crc_errors;
+                                });
+                            }
+                            DataRxEvent::Frame(frame) => {
+                                if !self
+                                    .handle_cscl_frame(
+                                        frame,
+                                        &mut session,
+                                        &ctl_frame_tx,
+                                        &data_frame_tx,
+                                        &dispatch_done_tx,
+                                    )
+                                    .await
+                                {
+                                    break 'session_loop;
+                                }
+                            }
                         }
                     }
 
-                    // Command from BPA / Coordinator
+                    done = dispatch_done_rx.recv() => {
+                        if let Some((ack_seq_opt, acceptance)) = done
+                            && let SessionState::Connected { ref mut cscl, .. } = session
+                        {
+                            cscl.pending_dispatches = cscl.pending_dispatches.saturating_sub(1);
+                            if acceptance == Acceptance::Accepted
+                                && let Some(seq) = ack_seq_opt
+                            {
+                                cscl.last_acked_rx_seq = Some(seq);
+                                let ack = encode_frame(&CsclFrame::Ack { seq });
+                                if ctl_frame_tx.send(ack).await.is_err() {
+                                    break 'session_loop;
+                                }
+                            }
+                        }
+                    }
+
                     cmd = self.cmd_rx.recv() => {
                         let Some(cmd) = cmd else {
                             break 'outer;
                         };
 
-                        match cmd {
-                            DriverCommand::Connect { callsign, node_id, reply } => {
-                                let upper_call = normalize_callsign(&callsign);
-                                let mycall = normalize_callsign(&self.config.my_callsign);
-                                if !is_valid_callsign(&upper_call) || !is_valid_callsign(&mycall) {
-                                    let _ = reply.send(Err(Error::InvalidCallsign(format!(
-                                        "Invalid callsign format (my={}, remote={})",
-                                        mycall, upper_call
-                                    ))));
-                                    continue;
-                                }
-                                match session {
-                                    SessionState::Disconnected => {
-                                        info!("dialing Mercury ARQ: CONNECT {} {}", mycall, upper_call);
-                                        let connect_cmd = format!("CONNECT {mycall} {upper_call}\r");
-                                        if let Err(err) = ctl_writer.write_all(connect_cmd.as_bytes()).await {
-                                            let _ = reply.send(Err(Error::Io(err)));
-                                        } else {
-                                            let _ = self.cache_peer(&upper_call, Some(node_id.clone()));
-                                            session = SessionState::Connecting {
-                                                peer_callsign: upper_call,
-                                                peer_node_id: node_id,
-                                                entered_at: Instant::now(),
-                                            };
-                                            pending_connect_reply = Some(reply);
-                                        }
-                                    }
-                                    SessionState::Connected { ref peer_callsign, .. } if peer_callsign == &upper_call => {
-                                        let _ = reply.send(Ok(()));
-                                    }
-                                    _ => {
-                                        let _ = reply.send(Err(Error::Busy));
-                                    }
-                                }
-                            }
-
-                            DriverCommand::Disconnect { reply } => {
-                                match session {
-                                    SessionState::Connected { .. } | SessionState::Connecting { .. } => {
-                                        self.remove_active_session_peer(&session).await;
-                                        if let Err(err) = ctl_writer.write_all(b"DISCONNECT\r").await {
-                                            session = SessionState::Disconnected;
-                                            let _ = reply.send(Err(Error::Io(err)));
-                                        } else {
-                                            session = SessionState::Disconnecting { entered_at: Instant::now() };
-                                            pending_disconnect_reply = Some(reply);
-                                        }
-                                    }
-                                    _ => {
-                                        let _ = reply.send(Ok(()));
-                                    }
-                                }
-                            }
-
-                            DriverCommand::Abort { reply } => {
-                                self.remove_active_session_peer(&session).await;
-                                let _ = ctl_writer.write_all(b"ABORT\rDISCONNECT\r").await;
-                                session = SessionState::Disconnected;
-                                if let Some(pending) = pending_connect_reply.take() {
-                                    let _ = pending.send(Err(Error::ConnectionFailed));
-                                }
-                                let mut snap = self.telemetry_tx.borrow().clone();
-                                snap.connected_peer = None;
-                                snap.connecting_peer = None;
-                                snap.ptt_tx = false;
-                                snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                let _ = self.telemetry_tx.send(snap);
-                                let _ = reply.send(Ok(()));
-                            }
-
-                            DriverCommand::SendRawCommand { command, reply } => {
-                                let line = format!("{command}\r");
-                                match ctl_writer.write_all(line.as_bytes()).await {
-                                    Ok(()) => {
-                                        let _ = ctl_writer.flush().await;
-                                        let _ = reply.send(Ok(()));
-                                    }
-                                    Err(e) => {
-                                        let _ = reply.send(Err(Error::Io(e)));
-                                    }
-                                }
-                            }
-
-                            DriverCommand::ForwardBundle { target_callsign, data, reply } => {
-                                if data.len() > MAX_MERCURY_FRAME {
-                                    let _ = reply.send(Err(Error::PayloadTooLarge {
-                                        size: data.len() as u64,
-                                        max: MAX_MERCURY_FRAME as u64,
-                                    }));
-                                    continue;
-                                }
-                                match session {
-                                    SessionState::Connected { ref peer_callsign, ref mut last_activity, .. } => {
-                                        let target = normalize_callsign(&target_callsign);
-                                        if target != *peer_callsign {
-                                            warn!(
-                                                "dropping bundle addressed to {target}: active Mercury ARQ session is with {peer_callsign}"
-                                            );
-                                            let _ = reply.send(Ok(ForwardBundleResult::NoNeighbour));
-                                            continue;
-                                        }
-                                        *last_activity = Instant::now();
-                                        {
-                                            let mut snap = self.telemetry_tx.borrow().clone();
-                                            snap.tx_frames = snap.tx_frames.saturating_add(1);
-                                            snap.updated_at_ms =
-                                                dtnpm_core::cla_supervisor::now_epoch_ms();
-                                            let _ = self.telemetry_tx.send(snap);
-                                        }
-                                        if data_tx_tx.send((data, reply)).await.is_err() {
-                                            break 'session_loop;
-                                        }
-                                    }
-
-                                    _ => {
-                                        let _ = reply.send(Err(Error::ConnectionFailed));
-                                    }
-                                }
-                            }
-
-                            DriverCommand::IsConnected { reply } => {
-                                let is_conn = matches!(session, SessionState::Connected { .. });
-                                let _ = reply.send(is_conn);
-                            }
-
-                            DriverCommand::RegisterPeer { peer } => {
-                                let _ = self.cache_peer(&peer.callsign, Some(peer.effective_node_id()));
-                            }
-
-                            DriverCommand::Shutdown => {
-                                self.remove_active_session_peer(&session).await;
-                                if matches!(session, SessionState::Connected { .. } | SessionState::Connecting { .. }) {
-                                    let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
-                                }
-                                ctl_reader_task.abort();
-                                data_reader_task.abort();
-                                data_writer_task.abort();
+                        if !self
+                            .handle_driver_command(
+                                cmd,
+                                &mut session,
+                                &mut ctl_writer,
+                                &data_frame_tx,
+                                &mut pending_connect_reply,
+                                &mut pending_disconnect_reply,
+                            )
+                            .await
+                        {
+                            if matches!(session, SessionState::Disconnected) && self.cmd_rx.is_closed() {
                                 break 'outer;
                             }
+                            // Shutdown or fatal writer close: check if Shutdown was requested
+                            break 'session_loop;
                         }
                     }
                 }
             }
 
-            // Reset session state and withdraw any BPA peer registration before reconnecting
+            self.fail_pending_transfers(&mut session).await;
             self.remove_active_session_peer(&session).await;
             session = SessionState::Disconnected;
-            {
-                let mut snap = self.telemetry_tx.borrow().clone();
-                snap.tnc_connected = false;
-                snap.ptt_tx = false;
-                snap.connecting_peer = None;
-                snap.connected_peer = None;
-                snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                let _ = self.telemetry_tx.send(snap);
-            }
+            self.update_telemetry(|s| {
+                s.tnc_connected = false;
+                s.ptt_tx = false;
+                s.connecting_peer = None;
+                s.connected_peer = None;
+                s.peer_mru = None;
+                s.backpressure_active = false;
+            });
             let _ = &session;
             if let Some(reply) = pending_connect_reply.take() {
                 let _ = reply.send(Err(Error::ConnectionFailed));
@@ -603,9 +631,565 @@ impl Driver {
             ctl_reader_task.abort();
             data_reader_task.abort();
             data_writer_task.abort();
+
+            if self.cmd_rx.is_closed() {
+                break 'outer;
+            }
         }
 
         info!("Mercury ARQ CLA driver shutdown");
+    }
+
+    async fn wait_offline_or_command(&mut self, delay: Duration, offline_msg: &str) -> bool {
+        tokio::select! {
+            _ = sleep(delay) => true,
+            cmd = self.cmd_rx.recv() => {
+                match cmd {
+                    Some(DriverCommand::Shutdown) | None => false,
+                    Some(DriverCommand::Connect { reply, .. }) => {
+                        let _ = reply.send(Err(Error::Control(offline_msg.into())));
+                        true
+                    }
+                    Some(DriverCommand::Disconnect { reply }) => {
+                        let _ = reply.send(Ok(()));
+                        true
+                    }
+                    Some(DriverCommand::Abort { reply }) => {
+                        let _ = reply.send(Ok(()));
+                        true
+                    }
+                    Some(DriverCommand::SendRawCommand { reply, .. }) => {
+                        let _ = reply.send(Err(Error::Control(offline_msg.into())));
+                        true
+                    }
+                    Some(DriverCommand::ForwardBundle { reply, .. }) => {
+                        let _ = reply.send(Err(Error::Control(offline_msg.into())));
+                        true
+                    }
+                    Some(DriverCommand::IsConnected { reply }) => {
+                        let _ = reply.send(false);
+                        true
+                    }
+                    Some(DriverCommand::RegisterPeer { peer }) => {
+                        let _ = self.cache_peer(&peer.callsign, Some(peer.effective_node_id()));
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_periodic_tick(
+        &self,
+        session: &mut SessionState,
+        ctl_writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        ctl_frame_tx: &mpsc::Sender<Bytes>,
+        data_frame_tx: &mpsc::Sender<Bytes>,
+        pending_connect_reply: &mut Option<oneshot::Sender<Result<()>>>,
+        pending_disconnect_reply: &mut Option<oneshot::Sender<Result<()>>>,
+    ) -> bool {
+        let now = Instant::now();
+        match session {
+            SessionState::Connected {
+                peer_callsign,
+                last_activity,
+                cscl,
+                ..
+            } => {
+                if let Some(idle_to) = self.config.idle_timeout
+                    && last_activity.elapsed() >= idle_to
+                {
+                    info!("idle timeout reached for peer {peer_callsign}, issuing disconnect");
+                    self.fail_pending_transfers(session).await;
+                    self.remove_active_session_peer(session).await;
+                    let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
+                    *session = SessionState::Disconnecting { entered_at: now };
+                    return true;
+                }
+
+                // Clear expired backpressure timer and resume TX queue.
+                if let Some(until) = cscl.backpressure_until
+                    && now >= until
+                {
+                    cscl.backpressure_until = None;
+                    self.update_telemetry(|s| {
+                        s.backpressure_active = false;
+                    });
+                    if !self.try_flush_tx(cscl, data_frame_tx).await {
+                        return false;
+                    }
+                }
+
+                // Check ACK_REQ retransmission timer (deferred while backpressured).
+                if !cscl.is_backpressured(now) {
+                    let mut failed_bundle: Option<Id> = None;
+                    let mut retransmit_wire: Option<Bytes> = None;
+
+                    if let Some(ref mut flight) = cscl.in_flight
+                        && flight.sent_at.elapsed() >= self.config.cscl.ack_rto
+                    {
+                        if flight.retries < self.config.cscl.ack_max_retries {
+                            flight.retries = flight.retries.saturating_add(1);
+                            flight.sent_at = now;
+                            retransmit_wire = Some(encode_frame(&CsclFrame::Data {
+                                ack_req: true,
+                                seq: flight.seq,
+                                payload: flight.payload.clone(),
+                            }));
+                        } else {
+                            failed_bundle = Some(flight.bundle_id.clone());
+                        }
+                    }
+
+                    if let Some(wire) = retransmit_wire {
+                        if data_frame_tx.send(wire).await.is_err() {
+                            return false;
+                        }
+                        self.update_telemetry(|s| {
+                            s.cscl_retransmissions = s.cscl_retransmissions.saturating_add(1);
+                            s.retries = s.retries.saturating_add(1);
+                        });
+                    } else if let Some(bundle_id) = failed_bundle {
+                        warn!(
+                            "CSCL ACK retries exhausted for bundle {bundle_id}; reporting failure"
+                        );
+                        cscl.in_flight = None;
+                        let _ = self
+                            .sink
+                            .transfer_outcome(&bundle_id, TransferOutcome::Failed)
+                            .await;
+                        if !self.try_flush_tx(cscl, data_frame_tx).await {
+                            return false;
+                        }
+                    }
+                }
+
+                // Keepalive liveness check (gated on half-duplex modem TX quiescence).
+                let (ptt_tx, buffer_bytes) = {
+                    let snap = self.telemetry_tx.borrow();
+                    (snap.ptt_tx, snap.buffer_bytes.unwrap_or(0))
+                };
+                if let Some(t_idle) = self.config.cscl.keepalive_idle
+                    && !ptt_tx
+                    && buffer_bytes == 0
+                {
+                    let due = match cscl.ping_pending {
+                        None => cscl.last_rx_activity.elapsed() >= t_idle,
+                        Some((_, sent_at)) => sent_at.elapsed() >= t_idle,
+                    };
+                    if due {
+                        if cscl.ping_retries >= self.config.cscl.keepalive_max_retries {
+                            warn!(
+                                "CSCL keepalive failed after {} unanswered PINGs for {peer_callsign}; closing link",
+                                cscl.ping_retries
+                            );
+                            self.fail_pending_transfers(session).await;
+                            self.remove_active_session_peer(session).await;
+                            let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
+                            *session = SessionState::Disconnecting { entered_at: now };
+                            return false;
+                        }
+                        let nonce = cscl.next_nonce();
+                        cscl.ping_retries = cscl.ping_retries.saturating_add(1);
+                        cscl.ping_pending = Some((nonce, now));
+                        let ping_wire = encode_frame(&CsclFrame::Ping { nonce });
+                        if ctl_frame_tx.send(ping_wire).await.is_err() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            SessionState::Connecting {
+                peer_callsign,
+                entered_at,
+                ..
+            } => {
+                let connect_to = self
+                    .config
+                    .connect_timeout
+                    .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+                if entered_at.elapsed() >= connect_to {
+                    warn!(
+                        "Mercury connect handshake to {peer_callsign} timed out after {connect_to:?}; resetting to Disconnected"
+                    );
+                    let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
+                    *session = SessionState::Disconnected;
+                    if let Some(reply) = pending_connect_reply.take() {
+                        let _ = reply.send(Err(Error::Timeout));
+                    }
+                }
+            }
+            SessionState::Disconnecting { entered_at }
+                if entered_at.elapsed() >= DISCONNECT_TIMEOUT =>
+            {
+                warn!(
+                    "Mercury disconnect handshake timed out after {DISCONNECT_TIMEOUT:?}; forcing Disconnected"
+                );
+                *session = SessionState::Disconnected;
+                if let Some(reply) = pending_disconnect_reply.take() {
+                    let _ = reply.send(Err(Error::Timeout));
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    async fn handle_cscl_frame(
+        &mut self,
+        frame: CsclFrame,
+        session: &mut SessionState,
+        ctl_frame_tx: &mpsc::Sender<Bytes>,
+        data_frame_tx: &mpsc::Sender<Bytes>,
+        dispatch_done_tx: &mpsc::Sender<(Option<u8>, Acceptance)>,
+    ) -> bool {
+        let SessionState::Connected {
+            peer_callsign,
+            peer_node_id,
+            last_activity,
+            cscl,
+        } = session
+        else {
+            warn!("received CSCL frame while session not connected; dropping");
+            return true;
+        };
+
+        let now = Instant::now();
+        *last_activity = now;
+        cscl.last_rx_activity = now;
+        cscl.ping_pending = None;
+        cscl.ping_retries = 0;
+
+        match frame {
+            CsclFrame::Hello {
+                reply_req,
+                local_mru,
+                node_eid,
+                ..
+            } => {
+                // Clear 1-entry duplicate cache on valid FRAME_HELLO (Section 5.1 & 5.3).
+                cscl.last_acked_rx_seq = None;
+                if local_mru > 0 {
+                    cscl.peer_mru = Some(local_mru);
+                    self.update_telemetry(|s| {
+                        s.peer_mru = Some(local_mru);
+                    });
+                }
+                if let Some(eid_str) = node_eid {
+                    if let Ok(parsed_nid) = eid_str.parse::<NodeId>() {
+                        *peer_node_id = parsed_nid.clone();
+                        let _ = self.cache_peer(peer_callsign, Some(parsed_nid.clone()));
+                        let cla_addr = callsign_to_cla_address(peer_callsign);
+                        let _ = self
+                            .sink
+                            .add_peer(cla_addr, std::slice::from_ref(&parsed_nid))
+                            .await;
+                    } else {
+                        warn!("ignoring invalid Node EID URI in FRAME_HELLO: {eid_str:?}");
+                    }
+                }
+                if reply_req
+                    && cscl
+                        .hello_sent_at
+                        .is_none_or(|t| t.elapsed() >= HELLO_REPLY_COOLDOWN)
+                {
+                    let hello_wire = self.build_hello_wire(false, false);
+                    if ctl_frame_tx.send(hello_wire).await.is_err() {
+                        return false;
+                    }
+                    cscl.hello_sent_at = Some(now);
+                }
+            }
+            CsclFrame::Data {
+                ack_req,
+                seq,
+                mut payload,
+            } => {
+                self.update_telemetry(|s| {
+                    s.rx_frames = s.rx_frames.saturating_add(1);
+                });
+                if ack_req && cscl.last_acked_rx_seq == Some(seq) {
+                    debug!("duplicate CSCL FRAME_DATA seq={seq}; re-emitting FRAME_ACK");
+                    let ack = encode_frame(&CsclFrame::Ack { seq });
+                    if ctl_frame_tx.send(ack).await.is_err() {
+                        return false;
+                    }
+                    return true;
+                }
+
+                if cscl.pending_dispatches >= BACKPRESSURE_HIGH_WATER {
+                    let bp = encode_frame(&CsclFrame::Backpressure {
+                        pause_ms: self.config.cscl.backpressure_pause_ms,
+                    });
+                    if ctl_frame_tx.send(bp).await.is_err() {
+                        return false;
+                    }
+                }
+
+                cscl.pending_dispatches = cscl.pending_dispatches.saturating_add(1);
+                let peer_addr = callsign_to_cla_address(peer_callsign);
+                let node_id = peer_node_id.clone();
+                let sink = self.sink.clone();
+                let done_tx = dispatch_done_tx.clone();
+                let ack_seq = ack_req.then_some(seq);
+                self.tasks.spawn(async move {
+                    debug!(
+                        "delivering received CSCL bundle ({} bytes) from peer {node_id}",
+                        payload.len()
+                    );
+                    let verdict = match sink
+                        .dispatch(Some(&node_id), Some(&peer_addr), &mut payload)
+                        .await
+                    {
+                        Ok(Acceptance::Accepted) => Acceptance::Accepted,
+                        Ok(Acceptance::Refused) => {
+                            warn!("bundle from {node_id} refused by BPA; withholding FRAME_ACK");
+                            Acceptance::Refused
+                        }
+                        Err(err) => {
+                            error!("dispatch to BPA failed: {err}");
+                            Acceptance::Refused
+                        }
+                    };
+                    let _ = done_tx.send((ack_seq, verdict)).await;
+                });
+            }
+            CsclFrame::Ack { seq } => {
+                let matched = cscl.in_flight.as_ref().is_some_and(|f| f.seq == seq);
+                if matched && let Some(flight) = cscl.in_flight.take() {
+                    self.update_telemetry(|s| {
+                        s.cscl_acks_rx = s.cscl_acks_rx.saturating_add(1);
+                    });
+                    let _ = self
+                        .sink
+                        .transfer_outcome(&flight.bundle_id, TransferOutcome::Completed)
+                        .await;
+                    if !self.try_flush_tx(cscl, data_frame_tx).await {
+                        return false;
+                    }
+                } else {
+                    debug!("ignoring unexpected or stale CSCL FRAME_ACK seq={seq}");
+                }
+            }
+            CsclFrame::Ping { nonce } => {
+                let pong = encode_frame(&CsclFrame::Pong { nonce });
+                if ctl_frame_tx.send(pong).await.is_err() {
+                    return false;
+                }
+            }
+            CsclFrame::Pong { nonce: _ } => {
+                // `ping_pending` and `ping_retries` already cleared above on any valid frame.
+            }
+            CsclFrame::Backpressure { pause_ms } => {
+                if pause_ms == 0 {
+                    cscl.backpressure_until = None;
+                    self.update_telemetry(|s| {
+                        s.backpressure_active = false;
+                    });
+                    if !self.try_flush_tx(cscl, data_frame_tx).await {
+                        return false;
+                    }
+                } else {
+                    cscl.backpressure_until =
+                        Some(now + Duration::from_millis(u64::from(pause_ms)));
+                    self.update_telemetry(|s| {
+                        s.backpressure_active = true;
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    async fn handle_driver_command(
+        &mut self,
+        cmd: DriverCommand,
+        session: &mut SessionState,
+        ctl_writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        data_frame_tx: &mpsc::Sender<Bytes>,
+        pending_connect_reply: &mut Option<oneshot::Sender<Result<()>>>,
+        pending_disconnect_reply: &mut Option<oneshot::Sender<Result<()>>>,
+    ) -> bool {
+        match cmd {
+            DriverCommand::Connect {
+                callsign,
+                node_id,
+                reply,
+            } => {
+                let upper_call = normalize_callsign(&callsign);
+                let mycall = normalize_callsign(&self.config.my_callsign);
+                if !is_valid_callsign(&upper_call) || !is_valid_callsign(&mycall) {
+                    let _ = reply.send(Err(Error::InvalidCallsign(format!(
+                        "Invalid callsign format (my={}, remote={})",
+                        mycall, upper_call
+                    ))));
+                    return true;
+                }
+                match session {
+                    SessionState::Disconnected => {
+                        info!("dialing Mercury ARQ: CONNECT {} {}", mycall, upper_call);
+                        let connect_cmd = format!("CONNECT {mycall} {upper_call}\r");
+                        if let Err(err) = ctl_writer.write_all(connect_cmd.as_bytes()).await {
+                            let _ = reply.send(Err(Error::Io(err)));
+                        } else {
+                            let _ = self.cache_peer(&upper_call, Some(node_id.clone()));
+                            *session = SessionState::Connecting {
+                                peer_callsign: upper_call,
+                                entered_at: Instant::now(),
+                            };
+                            *pending_connect_reply = Some(reply);
+                        }
+                    }
+                    SessionState::Connected { peer_callsign, .. }
+                        if *peer_callsign == upper_call =>
+                    {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {
+                        let _ = reply.send(Err(Error::Busy));
+                    }
+                }
+            }
+
+            DriverCommand::Disconnect { reply } => match session {
+                SessionState::Connected { .. } | SessionState::Connecting { .. } => {
+                    self.fail_pending_transfers(session).await;
+                    self.remove_active_session_peer(session).await;
+                    if let Err(err) = ctl_writer.write_all(b"DISCONNECT\r").await {
+                        *session = SessionState::Disconnected;
+                        let _ = reply.send(Err(Error::Io(err)));
+                    } else {
+                        *session = SessionState::Disconnecting {
+                            entered_at: Instant::now(),
+                        };
+                        *pending_disconnect_reply = Some(reply);
+                    }
+                }
+                _ => {
+                    let _ = reply.send(Ok(()));
+                }
+            },
+
+            DriverCommand::Abort { reply } => {
+                self.fail_pending_transfers(session).await;
+                self.remove_active_session_peer(session).await;
+                let _ = ctl_writer.write_all(b"ABORT\rDISCONNECT\r").await;
+                *session = SessionState::Disconnected;
+                if let Some(pending) = pending_connect_reply.take() {
+                    let _ = pending.send(Err(Error::ConnectionFailed));
+                }
+                self.update_telemetry(|s| {
+                    s.connected_peer = None;
+                    s.connecting_peer = None;
+                    s.peer_mru = None;
+                    s.backpressure_active = false;
+                    s.ptt_tx = false;
+                });
+                let _ = reply.send(Ok(()));
+            }
+
+            DriverCommand::SendRawCommand { command, reply } => {
+                let line = format!("{command}\r");
+                match ctl_writer.write_all(line.as_bytes()).await {
+                    Ok(()) => {
+                        let _ = ctl_writer.flush().await;
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(Error::Io(e)));
+                    }
+                }
+            }
+
+            DriverCommand::ForwardBundle {
+                bundle_id,
+                target_callsign,
+                data,
+                reply,
+            } => {
+                let SessionState::Connected {
+                    peer_callsign,
+                    last_activity,
+                    cscl,
+                    ..
+                } = session
+                else {
+                    let _ = reply.send(Err(Error::ConnectionFailed));
+                    return true;
+                };
+
+                let target = normalize_callsign(&target_callsign);
+                if target != *peer_callsign {
+                    warn!(
+                        "dropping bundle addressed to {target}: active Mercury ARQ session is with {peer_callsign}"
+                    );
+                    let _ = reply.send(Ok(ForwardBundleResult::NoNeighbour));
+                    return true;
+                }
+
+                let m_eff = usize::from(
+                    self.config
+                        .cscl
+                        .effective_max_tx_mru()
+                        .min(cscl.peer_mru.unwrap_or(u16::MAX)),
+                );
+                if data.len() > m_eff {
+                    let _ = reply.send(Err(Error::PayloadTooLarge {
+                        size: data.len() as u64,
+                        max: m_eff as u64,
+                    }));
+                    return true;
+                }
+
+                if cscl.tx_queue.len() >= MAX_TX_QUEUE {
+                    let _ = reply.send(Err(Error::Busy));
+                    return true;
+                }
+
+                *last_activity = Instant::now();
+                let ack_req = self.config.cscl.ack_enabled;
+                cscl.tx_queue.push_back(QueuedBundle {
+                    bundle_id,
+                    payload: data,
+                    ack_req,
+                });
+
+                let verdict = if ack_req {
+                    ForwardBundleResult::Accepted
+                } else {
+                    ForwardBundleResult::Sent
+                };
+                let _ = reply.send(Ok(verdict));
+
+                if !self.try_flush_tx(cscl, data_frame_tx).await {
+                    return false;
+                }
+            }
+
+            DriverCommand::IsConnected { reply } => {
+                let is_conn = matches!(session, SessionState::Connected { .. });
+                let _ = reply.send(is_conn);
+            }
+
+            DriverCommand::RegisterPeer { peer } => {
+                let _ = self.cache_peer(&peer.callsign, Some(peer.effective_node_id()));
+            }
+
+            DriverCommand::Shutdown => {
+                self.fail_pending_transfers(session).await;
+                self.remove_active_session_peer(session).await;
+                if matches!(
+                    session,
+                    SessionState::Connected { .. } | SessionState::Connecting { .. }
+                ) {
+                    let _ = ctl_writer.write_all(b"DISCONNECT\r").await;
+                }
+                *session = SessionState::Disconnected;
+                self.cmd_rx.close();
+                return false;
+            }
+        }
+        true
     }
 
     async fn connect_mercury_ports(&self) -> Result<(TcpStream, TcpStream)> {
@@ -663,33 +1247,61 @@ impl Driver {
         }
     }
 
-    async fn data_read_loop(mut reader: tokio::net::tcp::OwnedReadHalf, tx: mpsc::Sender<Bytes>) {
-        let mut len_buf = [0u8; 4];
+    async fn cscl_data_read_loop(
+        mut reader: tokio::net::tcp::OwnedReadHalf,
+        local_mru: u16,
+        tx: mpsc::Sender<DataRxEvent>,
+    ) {
+        let mut decoder = CsclStreamDecoder::new(local_mru);
+        let mut buf = [0u8; 4096];
+        let mut last_crc_errors = 0u64;
 
         loop {
-            if reader.read_exact(&mut len_buf).await.is_err() {
-                break;
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(DataRxEvent::Activity).await.is_err() {
+                        break;
+                    }
+                    let frames = decoder.push_bytes(&buf[..n]);
+                    let stats = decoder.stats();
+                    if stats.crc_errors != last_crc_errors {
+                        last_crc_errors = stats.crc_errors;
+                        if tx.send(DataRxEvent::Stats(stats)).await.is_err() {
+                            break;
+                        }
+                    }
+                    for frame in frames {
+                        if tx.send(DataRxEvent::Frame(frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
             }
-            let length = u32::from_be_bytes(len_buf) as usize;
-            if length == 0 {
-                continue;
-            }
-            if length > MAX_MERCURY_FRAME {
-                warn!(
-                    "Mercury TNC frame size {} exceeds maximum {}; aborting connection",
-                    length, MAX_MERCURY_FRAME
-                );
-                break;
-            }
+        }
+    }
 
-            let mut payload = vec![0u8; length];
-            if reader.read_exact(&mut payload).await.is_err() {
+    async fn cscl_data_writer_loop(
+        mut writer: tokio::net::tcp::OwnedWriteHalf,
+        mut ctl_frame_rx: mpsc::Receiver<Bytes>,
+        mut data_frame_rx: mpsc::Receiver<Bytes>,
+    ) {
+        loop {
+            let wire = tokio::select! {
+                biased;
+                msg = ctl_frame_rx.recv() => match msg {
+                    Some(b) => b,
+                    None => break,
+                },
+                msg = data_frame_rx.recv() => match msg {
+                    Some(b) => b,
+                    None => break,
+                },
+            };
+            if writer.write_all(&wire).await.is_err() {
                 break;
             }
-
-            if tx.send(Bytes::from(payload)).await.is_err() {
-                break;
-            }
+            let _ = writer.flush().await;
         }
     }
 
@@ -697,6 +1309,7 @@ impl Driver {
         &mut self,
         line: &str,
         session: &mut SessionState,
+        ctl_frame_tx: &mpsc::Sender<Bytes>,
         pending_connect_reply: &mut Option<oneshot::Sender<Result<()>>>,
         pending_disconnect_reply: &mut Option<oneshot::Sender<Result<()>>>,
     ) {
@@ -713,7 +1326,6 @@ impl Driver {
                 return;
             }
 
-            // Determine peer callsign
             let peer = if src == normalize_callsign(&self.config.my_callsign) {
                 dst
             } else {
@@ -733,36 +1345,46 @@ impl Driver {
                 .add_peer(cla_addr, std::slice::from_ref(&peer_node))
                 .await;
 
+            let mut cscl = Box::new(CsclSession::new());
+            let hello_wire = self.build_hello_wire(true, true);
+            if ctl_frame_tx.send(hello_wire).await.is_ok() {
+                cscl.hello_sent_at = Some(Instant::now());
+            }
+
             *session = SessionState::Connected {
                 peer_callsign: peer.clone(),
                 peer_node_id: peer_node,
-                connected_at: Instant::now(),
                 last_activity: Instant::now(),
+                cscl,
             };
 
-            let mut snap = self.telemetry_tx.borrow().clone();
-            snap.tnc_connected = true;
-            snap.connected_peer = Some(peer);
-            snap.connecting_peer = None;
-            snap.phy_rate_bps = parts.get(3).and_then(|s| s.parse::<u32>().ok());
-            snap.last_error = None;
-            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-            let _ = self.telemetry_tx.send(snap);
+            let phy_rate_bps = parts.get(3).and_then(|s| s.parse::<u32>().ok());
+            self.update_telemetry(|s| {
+                s.tnc_connected = true;
+                s.connected_peer = Some(peer);
+                s.connecting_peer = None;
+                s.peer_mru = None;
+                s.backpressure_active = false;
+                s.phy_rate_bps = phy_rate_bps;
+                s.last_error = None;
+            });
 
             if let Some(reply) = pending_connect_reply.take() {
                 let _ = reply.send(Ok(()));
             }
         } else if line == "DISCONNECTED" {
             info!("Mercury ARQ DISCONNECTED");
+            self.fail_pending_transfers(session).await;
             self.remove_active_session_peer(session).await;
             *session = SessionState::Disconnected;
 
-            let mut snap = self.telemetry_tx.borrow().clone();
-            snap.connected_peer = None;
-            snap.connecting_peer = None;
-            snap.ptt_tx = false;
-            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-            let _ = self.telemetry_tx.send(snap);
+            self.update_telemetry(|s| {
+                s.connected_peer = None;
+                s.connecting_peer = None;
+                s.peer_mru = None;
+                s.backpressure_active = false;
+                s.ptt_tx = false;
+            });
 
             if let Some(reply) = pending_connect_reply.take() {
                 let _ = reply.send(Err(Error::ConnectionFailed));
@@ -772,6 +1394,7 @@ impl Driver {
             }
         } else if line == "WRONG" {
             warn!("Mercury TNC returned WRONG while in state {:?}", *session);
+            self.fail_pending_transfers(session).await;
             self.remove_active_session_peer(session).await;
             *session = SessionState::Disconnected;
             if let Some(reply) = pending_connect_reply.take() {
@@ -787,28 +1410,24 @@ impl Driver {
             .or_else(|| line.strip_prefix("SN "))
         {
             if let Ok(snr) = rest.trim().parse::<f32>() {
-                let mut snap = self.telemetry_tx.borrow().clone();
-                snap.snr_db = Some(snr);
-                snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                let _ = self.telemetry_tx.send(snap);
+                self.update_telemetry(|s| {
+                    s.snr_db = Some(snr);
+                });
             }
         } else if line.eq_ignore_ascii_case("PTT ON") {
-            let mut snap = self.telemetry_tx.borrow().clone();
-            snap.ptt_tx = true;
-            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-            let _ = self.telemetry_tx.send(snap);
+            self.update_telemetry(|s| {
+                s.ptt_tx = true;
+            });
         } else if line.eq_ignore_ascii_case("PTT OFF") {
-            let mut snap = self.telemetry_tx.borrow().clone();
-            snap.ptt_tx = false;
-            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-            let _ = self.telemetry_tx.send(snap);
+            self.update_telemetry(|s| {
+                s.ptt_tx = false;
+            });
         } else if let Some(rest) = line.strip_prefix("BUFFER ")
             && let Ok(bytes) = rest.trim().parse::<u32>()
         {
-            let mut snap = self.telemetry_tx.borrow().clone();
-            snap.buffer_bytes = Some(bytes);
-            snap.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-            let _ = self.telemetry_tx.send(snap);
+            self.update_telemetry(|s| {
+                s.buffer_bytes = Some(bytes);
+            });
         }
     }
 }
@@ -858,6 +1477,7 @@ mod tests {
         };
         Driver {
             config,
+            local_node_id: Some("dtn://f4jxq/".parse().unwrap()),
             sink: Arc::new(NoopSink),
             tasks: Arc::new(TaskPool::new()),
             cmd_rx: rx,
@@ -869,14 +1489,13 @@ mod tests {
     #[tokio::test]
     async fn test_wrong_frame_resets_connecting_and_disconnecting_to_disconnected() {
         let mut driver = make_test_driver();
-        let node: NodeId = "dtn://on4kst/".parse().unwrap();
+        let (ctl_frame_tx, _ctl_frame_rx) = mpsc::channel(8);
 
         let (conn_tx, conn_rx) = oneshot::channel();
         let mut pending_connect = Some(conn_tx);
         let mut pending_disconnect = None;
         let mut session = SessionState::Connecting {
             peer_callsign: "ON4KST".into(),
-            peer_node_id: node,
             entered_at: Instant::now(),
         };
 
@@ -884,6 +1503,7 @@ mod tests {
             .handle_ctl_line(
                 "WRONG",
                 &mut session,
+                &ctl_frame_tx,
                 &mut pending_connect,
                 &mut pending_disconnect,
             )
@@ -902,6 +1522,7 @@ mod tests {
             .handle_ctl_line(
                 "WRONG",
                 &mut session,
+                &ctl_frame_tx,
                 &mut pending_connect,
                 &mut pending_disconnect,
             )
@@ -913,6 +1534,7 @@ mod tests {
     #[tokio::test]
     async fn test_connected_validates_callsigns_and_caps_peers_at_256() {
         let mut driver = make_test_driver();
+        let (ctl_frame_tx, _ctl_frame_rx) = mpsc::channel(512);
         let mut session = SessionState::Disconnected;
         let mut pending_conn = None;
         let mut pending_disc = None;
@@ -927,7 +1549,13 @@ mod tests {
             "CONNECTED INVALID! F4JXQ",
         ] {
             driver
-                .handle_ctl_line(bad_line, &mut session, &mut pending_conn, &mut pending_disc)
+                .handle_ctl_line(
+                    bad_line,
+                    &mut session,
+                    &ctl_frame_tx,
+                    &mut pending_conn,
+                    &mut pending_disc,
+                )
                 .await;
             assert_eq!(session, SessionState::Disconnected);
             assert!(driver.peers.is_empty());
@@ -938,7 +1566,13 @@ mod tests {
             let call = format!("ST{:04X}", i);
             let line = format!("CONNECTED F4JXQ {call}");
             driver
-                .handle_ctl_line(&line, &mut session, &mut pending_conn, &mut pending_disc)
+                .handle_ctl_line(
+                    &line,
+                    &mut session,
+                    &ctl_frame_tx,
+                    &mut pending_conn,
+                    &mut pending_disc,
+                )
                 .await;
         }
         assert_eq!(driver.peers.len(), MAX_PEERS);

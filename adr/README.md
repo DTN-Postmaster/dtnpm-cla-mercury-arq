@@ -8,3 +8,4 @@ This repository follows the Architecture Decision Record (ADR) convention for do
 |-----|-------|--------|
 | [0001](0001-mercury-arq-session-architecture.md) | Mercury Connected ARQ Dual-Socket Session Architecture | Accepted |
 | [0002](0002-session-timeouts-and-callsign-validation.md) | Session State Timeouts, Frame Bounds, and Callsign Validation | Accepted |
+| [0003](0003-cscl-v02-framing-and-link-control.md) | CSCL (`draft-f4jxq-dtn-cscl-02`) Framing and Link Control | Accepted |
