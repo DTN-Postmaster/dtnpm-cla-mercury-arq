@@ -88,11 +88,6 @@ fn default_local_mru() -> u16 {
     crate::cscl::DEFAULT_CSCL_MRU
 }
 
-fn default_ack_enabled() -> bool {
-    true
-}
-
-#[cfg(feature = "serde")]
 fn default_true() -> bool {
     true
 }
@@ -134,7 +129,7 @@ pub struct CsclConfig {
     pub max_tx_mru: Option<u16>,
 
     /// Request bundle-level `FRAME_ACK` (`ACK_REQ = 1`) for outbound bundles (default: true).
-    #[cfg_attr(feature = "serde", serde(default = "default_ack_enabled"))]
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
     pub ack_enabled: bool,
 
     /// Retransmission timeout for unacknowledged `FRAME_DATA` frames (default: 180s).
@@ -175,7 +170,7 @@ impl Default for CsclConfig {
         Self {
             local_mru: default_local_mru(),
             max_tx_mru: None,
-            ack_enabled: default_ack_enabled(),
+            ack_enabled: default_true(),
             ack_rto: default_ack_rto(),
             ack_max_retries: default_ack_max_retries(),
             keepalive_idle: default_keepalive_idle(),

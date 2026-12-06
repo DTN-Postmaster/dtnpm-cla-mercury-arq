@@ -1741,6 +1741,15 @@ impl Driver {
                 let _ = reply.send(Ok(()));
             }
         } else if line == "WRONG" {
+            if matches!(*session, SessionState::Disconnected)
+                && pending_connect_reply.is_none()
+                && pending_disconnect_reply.is_none()
+            {
+                debug!(
+                    "Mercury TNC returned WRONG while Disconnected (likely unsupported MONITOR ON on <1.9.23); ignoring"
+                );
+                return;
+            }
             warn!("Mercury TNC returned WRONG while in state {:?}", *session);
             self.fail_pending_transfers(session).await;
             self.remove_active_session_peer(session).await;
@@ -1792,7 +1801,8 @@ impl Driver {
                 s.buffer_bytes = Some(bytes);
             });
             self.update_buffer_progress(session, bytes);
-        } else if line.starts_with("MONITOR ")
+        } else if self.config.monitor_beacons
+            && line.starts_with("MONITOR ")
             && let Some(ev) = parse_monitor_line(line, &self.config.my_callsign)
         {
             let msg = format_monitor_console_msg(&ev);
@@ -1839,6 +1849,14 @@ pub fn parse_monitor_line(line: &str, local_callsign: &str) -> Option<MercuryHea
         return None;
     }
     let mode = tokens.next()?.trim().to_ascii_uppercase();
+    if mode.is_empty()
+        || mode.len() > 24
+        || !mode
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
     let kind_tok = tokens.next()?.trim().to_ascii_uppercase();
 
     let kind = match kind_tok.as_str() {
@@ -1865,25 +1883,25 @@ pub fn parse_monitor_line(line: &str, local_callsign: &str) -> Option<MercuryHea
             "LAYOUT" => layout = val.parse::<u32>().ok(),
             "CALL" if kind == MercuryHeardKind::Beacon => {
                 let norm = normalize_callsign(val);
-                if !norm.is_empty() {
+                if is_valid_callsign(&norm) {
                     callsign = Some(norm);
                 }
             }
             "FROM" if matches!(kind, MercuryHeardKind::Call | MercuryHeardKind::Cq) => {
                 let norm = normalize_callsign(val);
-                if !norm.is_empty() {
+                if is_valid_callsign(&norm) {
                     callsign = Some(norm);
                 }
             }
             "FREQ" => freq_hz = val.parse::<u64>().ok().filter(|&f| f > 0),
             "GRID" => {
                 let g = val.to_ascii_uppercase();
-                if !g.is_empty() {
+                if (4..=10).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_alphanumeric()) {
                     grid = Some(g);
                 }
             }
             "BW" => bw_hz = val.parse::<u32>().ok().filter(|&b| b > 0),
-            "SNR" => snr_db = val.parse::<f32>().ok(),
+            "SNR" => snr_db = val.parse::<f32>().ok().filter(|v| v.is_finite()),
             _ => {}
         }
     }
@@ -1894,7 +1912,9 @@ pub fn parse_monitor_line(line: &str, local_callsign: &str) -> Option<MercuryHea
 
     let callsign = callsign?;
     let local_norm = normalize_callsign(local_callsign);
-    if !local_norm.is_empty() && callsign == local_norm {
+    let call_base = callsign.strip_suffix("-0").unwrap_or(&callsign);
+    let local_base = local_norm.strip_suffix("-0").unwrap_or(&local_norm);
+    if !local_base.is_empty() && call_base == local_base {
         return None;
     }
 
@@ -2149,5 +2169,75 @@ mod tests {
         assert!(
             parse_monitor_line("MONITOR DATAC16 ACCEPT BW=2300 SID=42 SNR=17.9", "F4JXQ").is_none()
         );
+
+        // -0 SSID normalization on self-callsign
+        assert!(
+            parse_monitor_line("MONITOR DATAC16 STATION LAYOUT=2 CALL=F4JXQ-0", "F4JXQ").is_none()
+        );
+        assert!(
+            parse_monitor_line("MONITOR DATAC16 STATION LAYOUT=2 CALL=F4JXQ", "F4JXQ-0").is_none()
+        );
+
+        // Invalid callsign, oversized mode, invalid grid, and non-finite SNR rejected
+        assert!(
+            parse_monitor_line(
+                "MONITOR DATAC16 STATION LAYOUT=2 CALL=BAD\x1b[31m!",
+                "F4JXQ"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_monitor_line(
+                "MONITOR THIS_MODE_IS_WAY_TOO_LONG_TO_BE_VALID STATION LAYOUT=2 CALL=K6ORJ",
+                "F4JXQ"
+            )
+            .is_none()
+        );
+        let ev_bad_extras = parse_monitor_line(
+            "MONITOR DATAC16 STATION LAYOUT=2 CALL=K6ORJ GRID=X SNR=NaN",
+            "F4JXQ",
+        )
+        .expect("valid callsign still parsed with bad optional fields stripped");
+        assert_eq!(ev_bad_extras.grid, None);
+        assert_eq!(ev_bad_extras.snr_db, None);
+    }
+
+    #[tokio::test]
+    async fn test_handle_ctl_line_monitor_dispatch_and_disable() {
+        let mut driver = make_test_driver();
+        let mut heard_rx = driver.heard_tx.subscribe();
+        let mut event_rx = driver.event_tx.subscribe();
+        let (ctl_frame_tx, _ctl_frame_rx) = mpsc::channel(8);
+        let mut pending_connect = None;
+        let mut pending_disconnect = None;
+        let mut session = SessionState::Disconnected;
+
+        driver
+            .handle_ctl_line(
+                "MONITOR DATAC16 STATION LAYOUT=2 CALL=K6ORJ FREQ=7102500 GRID=CM87 SNR=5.0",
+                &mut session,
+                &ctl_frame_tx,
+                &mut pending_connect,
+                &mut pending_disconnect,
+            )
+            .await;
+
+        let heard_ev = heard_rx.try_recv().expect("expected heard event");
+        assert_eq!(heard_ev.callsign, "K6ORJ");
+        let log_ev = event_rx.try_recv().expect("expected BEACON console event");
+        assert_eq!(log_ev.tag, "BEACON");
+
+        // When monitor_beacons is false, MONITOR lines are ignored.
+        driver.config.monitor_beacons = false;
+        driver
+            .handle_ctl_line(
+                "MONITOR DATAC16 CALL FROM=VA3NB SNR=10.0",
+                &mut session,
+                &ctl_frame_tx,
+                &mut pending_connect,
+                &mut pending_disconnect,
+            )
+            .await;
+        assert!(heard_rx.try_recv().is_err());
     }
 }
