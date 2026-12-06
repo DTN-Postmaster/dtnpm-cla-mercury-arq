@@ -17,7 +17,8 @@ use hardy_bpv7::eid::NodeId;
 
 use crate::config::{Config, PeerEntry, is_valid_callsign, normalize_callsign};
 use crate::driver::{
-    Driver, DriverCommand, MercuryDriverSnapshot, MercuryEvent, cla_address_to_callsign,
+    Driver, DriverCommand, MercuryDriverSnapshot, MercuryEvent, MercuryHeardEvent,
+    cla_address_to_callsign,
 };
 use crate::error::{Error, Result};
 
@@ -34,6 +35,7 @@ struct ClaInner {
 pub struct MercuryCla {
     config: Config,
     event_tx: broadcast::Sender<MercuryEvent>,
+    heard_tx: broadcast::Sender<MercuryHeardEvent>,
     inner: Arc<RwLock<Option<ClaInner>>>,
 }
 
@@ -42,9 +44,11 @@ impl MercuryCla {
     #[must_use]
     pub fn new(config: Config) -> Self {
         let (event_tx, _) = broadcast::channel(128);
+        let (heard_tx, _) = broadcast::channel(128);
         Self {
             config,
             event_tx,
+            heard_tx,
             inner: Arc::new(RwLock::new(None)),
         }
     }
@@ -53,6 +57,12 @@ impl MercuryCla {
     #[must_use]
     pub fn subscribe_events(&self) -> broadcast::Receiver<MercuryEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Subscribes to passive RF / gateway beacon heard events from Mercury `MONITOR` mode.
+    #[must_use]
+    pub fn subscribe_heard(&self) -> broadcast::Receiver<MercuryHeardEvent> {
+        self.heard_tx.subscribe()
     }
 
     /// Returns the initialisation parameters for registering this CLA with the BPA.
@@ -264,6 +274,7 @@ impl Cla for MercuryCla {
             cmd_rx,
             telemetry_tx,
             self.event_tx.clone(),
+            self.heard_tx.clone(),
         );
 
         let mut inner_guard = self.inner.write().await;

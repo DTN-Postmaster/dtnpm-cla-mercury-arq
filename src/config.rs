@@ -92,6 +92,11 @@ fn default_ack_enabled() -> bool {
     true
 }
 
+#[cfg(feature = "serde")]
+fn default_true() -> bool {
+    true
+}
+
 fn default_ack_rto() -> Duration {
     Duration::from_secs(180)
 }
@@ -293,6 +298,10 @@ pub struct Config {
     /// CSCL (`draft-f4jxq-dtn-cscl-02`) framing and link-control parameters.
     #[cfg_attr(feature = "serde", serde(default))]
     pub cscl: CsclConfig,
+
+    /// Enable Mercury `MONITOR ON` to passively collect gateway beacons and heard calls (default: true).
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub monitor_beacons: bool,
 }
 
 impl Default for Config {
@@ -309,6 +318,7 @@ impl Default for Config {
             idle_timeout: None,
             peers: Vec::new(),
             cscl: CsclConfig::default(),
+            monitor_beacons: true,
         }
     }
 }

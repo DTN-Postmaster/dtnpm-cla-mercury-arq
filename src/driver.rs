@@ -63,6 +63,26 @@ pub struct MercuryEvent {
     pub message: String,
 }
 
+/// Kind of passive RF / beacon observation decoded by Mercury `MONITOR` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MercuryHeardKind {
+    Beacon,
+    Call,
+    Cq,
+}
+
+/// Passive RF or gateway beacon observation parsed from Mercury `MONITOR` lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MercuryHeardEvent {
+    pub callsign: String,
+    pub kind: MercuryHeardKind,
+    pub mode: String,
+    pub freq_hz: Option<u64>,
+    pub grid: Option<String>,
+    pub bw_hz: Option<u32>,
+    pub snr_db: Option<f32>,
+}
+
 /// Live telemetry snapshot exposed by the Mercury ARQ driver.
 #[derive(Debug, Clone, Default)]
 pub struct MercuryDriverSnapshot {
@@ -246,11 +266,13 @@ pub struct Driver {
     peers: HashMap<String, NodeId>,
     telemetry_tx: watch::Sender<MercuryDriverSnapshot>,
     event_tx: broadcast::Sender<MercuryEvent>,
+    heard_tx: broadcast::Sender<MercuryHeardEvent>,
     last_logged_snr: Option<f32>,
     last_logged_ptt: Option<bool>,
 }
 
 impl Driver {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         mut config: Config,
         local_node_id: Option<NodeId>,
@@ -259,6 +281,7 @@ impl Driver {
         cmd_rx: mpsc::Receiver<DriverCommand>,
         telemetry_tx: watch::Sender<MercuryDriverSnapshot>,
         event_tx: broadcast::Sender<MercuryEvent>,
+        heard_tx: broadcast::Sender<MercuryHeardEvent>,
     ) -> tokio::task::JoinHandle<()> {
         if let Err(e) = config.validate_callsign() {
             error!("Mercury CLA callsign validation failed: {e}");
@@ -297,6 +320,7 @@ impl Driver {
             peers,
             telemetry_tx,
             event_tx,
+            heard_tx,
             last_logged_snr: None,
             last_logged_ptt: None,
         };
@@ -1465,9 +1489,14 @@ impl Driver {
                 "Invalid configured my_callsign: {mycall}"
             )));
         }
+        let monitor_cmd = if self.config.monitor_beacons {
+            "MONITOR ON\r"
+        } else {
+            ""
+        };
         let setup = format!(
-            "MYCALL {}\rBW{}\rLISTEN ON\r",
-            mycall, self.config.bandwidth
+            "MYCALL {}\rBW{}\rLISTEN ON\r{}",
+            mycall, self.config.bandwidth, monitor_cmd
         );
         ctl.write_all(setup.as_bytes()).await?;
         ctl.flush().await?;
@@ -1763,8 +1792,121 @@ impl Driver {
                 s.buffer_bytes = Some(bytes);
             });
             self.update_buffer_progress(session, bytes);
+        } else if line.starts_with("MONITOR ")
+            && let Some(ev) = parse_monitor_line(line, &self.config.my_callsign)
+        {
+            let msg = format_monitor_console_msg(&ev);
+            let tag = match ev.kind {
+                MercuryHeardKind::Beacon => "BEACON",
+                MercuryHeardKind::Call | MercuryHeardKind::Cq => "MON",
+            };
+            self.emit_event(tag, msg);
+            let _ = self.heard_tx.send(ev);
         }
     }
+}
+
+fn format_monitor_console_msg(ev: &MercuryHeardEvent) -> String {
+    let mut parts = vec![ev.callsign.clone(), ev.mode.clone()];
+    if let Some(freq) = ev.freq_hz {
+        let mhz = (freq as f64) / 1_000_000.0;
+        parts.push(format!("{mhz:.4} MHz"));
+    }
+    if let Some(ref grid) = ev.grid {
+        parts.push(grid.clone());
+    }
+    if let Some(bw) = ev.bw_hz {
+        parts.push(format!("BW{bw}"));
+    }
+    if let Some(snr) = ev.snr_db {
+        parts.push(format!("SNR {snr:.1} dB"));
+    }
+    parts.join(" ")
+}
+
+/// Parses a Mercury 1.9.23+ `MONITOR` control-port line into a [`MercuryHeardEvent`].
+///
+/// Supported formats:
+/// - `MONITOR <mode> STATION LAYOUT=2 CALL=<call> [FREQ=<Hz>] [GRID=<grid>] [BW=<bw>] [SNR=<dB>]`
+/// - `MONITOR <mode> CALL FROM=<call> [BW=<bw>] [SNR=<dB>]`
+/// - `MONITOR <mode> CQ FROM=<call> [BW=<bw>] [SNR=<dB>]`
+///
+/// Returns `None` for lines without a recoverable remote callsign or self-transmissions.
+#[must_use]
+pub fn parse_monitor_line(line: &str, local_callsign: &str) -> Option<MercuryHeardEvent> {
+    let mut tokens = line.split_whitespace();
+    if tokens.next()? != "MONITOR" {
+        return None;
+    }
+    let mode = tokens.next()?.trim().to_ascii_uppercase();
+    let kind_tok = tokens.next()?.trim().to_ascii_uppercase();
+
+    let kind = match kind_tok.as_str() {
+        "STATION" => MercuryHeardKind::Beacon,
+        "CALL" => MercuryHeardKind::Call,
+        "CQ" => MercuryHeardKind::Cq,
+        _ => return None,
+    };
+
+    let mut layout: Option<u32> = None;
+    let mut callsign: Option<String> = None;
+    let mut freq_hz: Option<u64> = None;
+    let mut grid: Option<String> = None;
+    let mut bw_hz: Option<u32> = None;
+    let mut snr_db: Option<f32> = None;
+
+    for tok in tokens {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_uppercase();
+        let val = v.trim();
+        match key.as_str() {
+            "LAYOUT" => layout = val.parse::<u32>().ok(),
+            "CALL" if kind == MercuryHeardKind::Beacon => {
+                let norm = normalize_callsign(val);
+                if !norm.is_empty() {
+                    callsign = Some(norm);
+                }
+            }
+            "FROM" if matches!(kind, MercuryHeardKind::Call | MercuryHeardKind::Cq) => {
+                let norm = normalize_callsign(val);
+                if !norm.is_empty() {
+                    callsign = Some(norm);
+                }
+            }
+            "FREQ" => freq_hz = val.parse::<u64>().ok().filter(|&f| f > 0),
+            "GRID" => {
+                let g = val.to_ascii_uppercase();
+                if !g.is_empty() {
+                    grid = Some(g);
+                }
+            }
+            "BW" => bw_hz = val.parse::<u32>().ok().filter(|&b| b > 0),
+            "SNR" => snr_db = val.parse::<f32>().ok(),
+            _ => {}
+        }
+    }
+
+    if kind == MercuryHeardKind::Beacon && layout != Some(2) {
+        return None;
+    }
+
+    let callsign = callsign?;
+    let local_norm = normalize_callsign(local_callsign);
+    if !local_norm.is_empty() && callsign == local_norm {
+        return None;
+    }
+
+    Some(MercuryHeardEvent {
+        callsign,
+        kind,
+        mode,
+        freq_hz,
+        grid,
+        bw_hz,
+        snr_db,
+    })
 }
 
 #[cfg(test)]
@@ -1807,6 +1949,7 @@ mod tests {
         let (_tx, rx) = mpsc::channel(8);
         let (tel_tx, _tel_rx) = watch::channel(MercuryDriverSnapshot::default());
         let (event_tx, _) = broadcast::channel(16);
+        let (heard_tx, _) = broadcast::channel(16);
         let config = Config {
             my_callsign: "F4JXQ".into(),
             ..Default::default()
@@ -1820,6 +1963,7 @@ mod tests {
             peers: HashMap::new(),
             telemetry_tx: tel_tx,
             event_tx,
+            heard_tx,
             last_logged_snr: None,
             last_logged_ptt: None,
         }
@@ -1955,6 +2099,55 @@ mod tests {
                 local_mru: 2048,
                 node_eid: Some("ipn:42.0".to_string()),
             }]
+        );
+    }
+
+    #[test]
+    fn test_parse_monitor_gateway_beacon_and_passive_frames() {
+        let beacon =
+            "MONITOR DATAC16 STATION LAYOUT=2 CALL=k6orj FREQ=7102500 GRID=cm87 BW=2300 SNR=-4.5";
+        let ev = parse_monitor_line(beacon, "F4JXQ").expect("expected beacon event");
+        assert_eq!(ev.callsign, "K6ORJ");
+        assert_eq!(ev.kind, MercuryHeardKind::Beacon);
+        assert_eq!(ev.mode, "DATAC16");
+        assert_eq!(ev.freq_hz, Some(7_102_500));
+        assert_eq!(ev.grid.as_deref(), Some("CM87"));
+        assert_eq!(ev.bw_hz, Some(2300));
+        assert_eq!(ev.snr_db, Some(-4.5));
+
+        // Partial beacon (no FREQ or GRID)
+        let partial = "MONITOR DATAC16 STATION LAYOUT=2 CALL=VA3NB SNR=11.0";
+        let ev2 = parse_monitor_line(partial, "F4JXQ").expect("expected partial beacon");
+        assert_eq!(ev2.callsign, "VA3NB");
+        assert_eq!(ev2.freq_hz, None);
+        assert_eq!(ev2.grid, None);
+        assert_eq!(ev2.snr_db, Some(11.0));
+
+        // Passive CALL and CQ
+        let call_line = "MONITOR DATAC16 CALL FROM=K7EK BW=2300 SID=42 SNR=18.1";
+        let ev3 = parse_monitor_line(call_line, "F4JXQ").expect("expected CALL event");
+        assert_eq!(ev3.kind, MercuryHeardKind::Call);
+        assert_eq!(ev3.callsign, "K7EK");
+        assert_eq!(ev3.bw_hz, Some(2300));
+
+        let cq_line = "MONITOR DATAC16 CQ FROM=ON4KST BW=500 SNR=2.0";
+        let ev4 = parse_monitor_line(cq_line, "F4JXQ").expect("expected CQ event");
+        assert_eq!(ev4.kind, MercuryHeardKind::Cq);
+        assert_eq!(ev4.callsign, "ON4KST");
+
+        // Self-callsign and unknown layout ignored
+        assert!(
+            parse_monitor_line(
+                "MONITOR DATAC16 STATION LAYOUT=2 CALL=f4jxq SNR=20.0",
+                "F4JXQ"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_monitor_line("MONITOR DATAC16 STATION LAYOUT=1 CALL=K6ORJ", "F4JXQ").is_none()
+        );
+        assert!(
+            parse_monitor_line("MONITOR DATAC16 ACCEPT BW=2300 SID=42 SNR=17.9", "F4JXQ").is_none()
         );
     }
 }

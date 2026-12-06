@@ -12,8 +12,8 @@ pub use config::{
 };
 pub use cscl::{CsclDecoderStats, CsclFrame, DEFAULT_CSCL_MRU};
 pub use driver::{
-    MAX_MERCURY_FRAME, MercuryDriverSnapshot, MercuryEvent, callsign_to_cla_address,
-    cla_address_to_callsign,
+    MAX_MERCURY_FRAME, MercuryDriverSnapshot, MercuryEvent, MercuryHeardEvent, MercuryHeardKind,
+    callsign_to_cla_address, cla_address_to_callsign, parse_monitor_line,
 };
 pub use error::{Error, Result};
 
