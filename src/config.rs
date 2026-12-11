@@ -73,11 +73,15 @@ fn default_bandwidth() -> u32 {
 }
 
 fn default_connect_timeout() -> Duration {
-    Duration::from_secs(60)
+    Duration::from_secs(180)
 }
 
 fn default_grace_period() -> Duration {
-    Duration::from_secs(60)
+    Duration::from_secs(30)
+}
+
+fn default_idle_timeout() -> Option<Duration> {
+    Some(Duration::from_secs(120))
 }
 
 fn default_disconnect_timeout() -> Duration {
@@ -259,14 +263,14 @@ pub struct Config {
     /// ARQ bandwidth in Hz (e.g. 500, 2300, 2750; default 2300).
     pub bandwidth: u32,
 
-    /// Connect handshake timeout (default: 60s).
+    /// Connect handshake timeout (default: 3min).
     #[cfg_attr(
         feature = "serde",
         serde(with = "dtnpm_core::duration::serde_duration_opt", default)
     )]
     pub connect_timeout: Option<Duration>,
 
-    /// Grace period after contact duration expires to drain an in-flight bundle (default: 60s).
+    /// Grace period after contact duration expires to drain an in-flight bundle (default: 30s).
     #[cfg_attr(
         feature = "serde",
         serde(with = "dtnpm_core::duration::serde_duration_opt", default)
@@ -280,10 +284,13 @@ pub struct Config {
     )]
     pub disconnect_timeout: Option<Duration>,
 
-    /// Idle timeout after which an active session with no traffic is closed (optional).
+    /// Idle timeout after which an active session with no traffic is closed (default: 2min).
     #[cfg_attr(
         feature = "serde",
-        serde(with = "dtnpm_core::duration::serde_duration_opt", default)
+        serde(
+            with = "dtnpm_core::duration::serde_duration_opt",
+            default = "default_idle_timeout"
+        )
     )]
     pub idle_timeout: Option<Duration>,
 
@@ -310,7 +317,7 @@ impl Default for Config {
             connect_timeout: Some(default_connect_timeout()),
             grace_period: Some(default_grace_period()),
             disconnect_timeout: Some(default_disconnect_timeout()),
-            idle_timeout: None,
+            idle_timeout: default_idle_timeout(),
             peers: Vec::new(),
             cscl: CsclConfig::default(),
             monitor_beacons: true,
