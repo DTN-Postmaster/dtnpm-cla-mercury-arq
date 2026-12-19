@@ -72,8 +72,11 @@ fn default_bandwidth() -> u32 {
     2300
 }
 
+/// Default connect handshake timeout (3min / 180s).
+pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(180);
+
 fn default_connect_timeout() -> Duration {
-    Duration::from_secs(60)
+    DEFAULT_CONNECT_TIMEOUT
 }
 
 fn default_connect_timeout_opt() -> Option<Duration> {
@@ -275,7 +278,7 @@ pub struct Config {
     /// ARQ bandwidth in Hz (e.g. 500, 2300, 2750; default 2300).
     pub bandwidth: u32,
 
-    /// Connect handshake timeout (default: 60s).
+    /// Connect handshake timeout (default: 3min / 180s).
     #[cfg_attr(
         feature = "serde",
         serde(
@@ -426,7 +429,7 @@ mod tests {
     #[test]
     fn test_default_config_matches_adr_0003() {
         let cfg = Config::default();
-        assert_eq!(cfg.connect_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(cfg.connect_timeout, Some(Duration::from_secs(180)));
         assert_eq!(cfg.grace_period, Some(Duration::from_secs(60)));
         assert_eq!(cfg.disconnect_timeout, Some(Duration::from_secs(90)));
         assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(120)));
@@ -445,7 +448,7 @@ mod tests {
         assert_eq!(parsed.control_addr, expected.control_addr);
         assert_eq!(parsed.data_addr, expected.data_addr);
         assert_eq!(parsed.bandwidth, expected.bandwidth);
-        assert_eq!(parsed.connect_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(parsed.connect_timeout, Some(Duration::from_secs(180)));
         assert_eq!(parsed.grace_period, Some(Duration::from_secs(60)));
         assert_eq!(parsed.disconnect_timeout, Some(Duration::from_secs(90)));
         assert_eq!(parsed.idle_timeout, Some(Duration::from_secs(120)));
@@ -573,7 +576,7 @@ keepalive-idle = \"90s\"
         let parsed_partial: Config = toml::from_str(partial_toml)?;
         assert_eq!(
             parsed_partial.connect_timeout,
-            Some(Duration::from_secs(60))
+            Some(Duration::from_secs(180))
         );
         assert_eq!(parsed_partial.grace_period, Some(Duration::from_secs(20)));
         assert_eq!(

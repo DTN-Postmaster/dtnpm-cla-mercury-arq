@@ -15,7 +15,9 @@ use hardy_bpa::stream::{Receiver, buffer_stream};
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 
-use crate::config::{Config, PeerEntry, is_valid_callsign, normalize_callsign};
+use crate::config::{
+    Config, DEFAULT_CONNECT_TIMEOUT, PeerEntry, is_valid_callsign, normalize_callsign,
+};
 use crate::driver::{
     Driver, DriverCommand, MercuryDriverSnapshot, MercuryEvent, MercuryHeardEvent,
     cla_address_to_callsign,
@@ -123,7 +125,7 @@ impl MercuryCla {
         let timeout = self
             .config
             .connect_timeout
-            .unwrap_or(std::time::Duration::from_secs(60));
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
         match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(Error::DriverClosed),

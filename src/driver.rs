@@ -18,7 +18,9 @@ use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink, Transfer
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 
-use crate::config::{Config, PeerEntry, is_valid_callsign, normalize_callsign};
+use crate::config::{
+    Config, DEFAULT_CONNECT_TIMEOUT, PeerEntry, is_valid_callsign, normalize_callsign,
+};
 use crate::cscl::{CSCL_VERSION, CsclDecoderStats, CsclFrame, CsclStreamDecoder, encode_frame};
 use crate::error::{Error, Result};
 
@@ -35,7 +37,6 @@ const MAX_TX_QUEUE: usize = 64;
 const MAX_INBOUND_DISPATCHES: usize = 16;
 const BACKPRESSURE_HIGH_WATER: usize = 12;
 
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Mercury TNC ASCII control command sent to immediately abort an active call

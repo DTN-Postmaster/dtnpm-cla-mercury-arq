@@ -18,7 +18,7 @@ Previously, `dtnpm-cla-mercury-arq` framed bundles over the Mercury ARQ data soc
 2. **HF-Safe Operational Defaults (`CsclConfig` & `Config`)**:
    - `local_mru = 2048` (per RFC Section 4.6 HF ARQ recommendation; configurable up to `65535`).
    - `ack_enabled = true`, `ack_rto = 180s`, `ack_max_retries = 3` to match slow HF ARQ round-trips without premature retransmissions.
-   - `connect_timeout = 60s`, `grace_period = 60s`, `disconnect_timeout = 90s` (aligned with Mercury's 45s deferred `DISCONNECT` drain + teardown), `keepalive_idle = Some(120s)`, `keepalive_max_retries = 3`, `backpressure_pause_ms = 15000`, and at most one `FRAME_HELLO` emitted per Mercury session (`hello_sent_at.is_none()`).
+   - `connect_timeout = 180s` (3min), `grace_period = 60s`, `disconnect_timeout = 90s` (aligned with Mercury's 45s deferred `DISCONNECT` drain + teardown), `keepalive_idle = Some(120s)`, `keepalive_max_retries = 3`, `backpressure_pause_ms = 15000`, and at most one `FRAME_HELLO` emitted per Mercury session (`hello_sent_at.is_none()`).
 3. **Defensive Protocol Choices**:
    - **Stop-and-Wait (`window = 1`)** for `ACK_REQ = 1` outbound transfers, matching the 1-entry duplicate suppression cache recommended in Section 5.3.
    - **Deferred `DISCONNECT` Drain Preservation**: While in `SessionState::Disconnecting`, `CsclSession` and `in_flight` remain active to receive `FRAME_DATA` / `FRAME_ACK` / `FRAME_PING` until Mercury emits `DISCONNECTED` (or `disconnect_timeout` expires), preventing packet drops during Mercury's 45s TX drain.
