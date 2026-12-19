@@ -228,6 +228,12 @@ impl CsclSession {
         self.next_ping_nonce = self.next_ping_nonce.wrapping_add(1);
         nonce
     }
+
+    fn record_rx_activity(&mut self, now: Instant) {
+        self.last_rx_activity = now;
+        self.ping_pending = None;
+        self.ping_retries = 0;
+    }
 }
 
 #[derive(Debug)]
@@ -774,33 +780,17 @@ impl Driver {
                             warn!("Mercury data connection closed");
                             break 'session_loop;
                         };
-                        match ev {
-                            DataRxEvent::Activity => {
-                                if let SessionState::Connected { ref mut last_activity, ref mut cscl, .. } = session {
-                                    let now = Instant::now();
-                                    *last_activity = now;
-                                    cscl.last_rx_activity = now;
-                                }
-                            }
-                            DataRxEvent::Stats(stats) => {
-                                self.update_telemetry(|s| {
-                                    s.cscl_crc_errors = stats.crc_errors;
-                                });
-                            }
-                            DataRxEvent::Frame(frame) => {
-                                if !self
-                                    .handle_cscl_frame(
-                                        frame,
-                                        &mut session,
-                                        &ctl_frame_tx,
-                                        &data_frame_tx,
-                                        &dispatch_done_tx,
-                                    )
-                                    .await
-                                {
-                                    break 'session_loop;
-                                }
-                            }
+                        if !self
+                            .handle_data_rx_event(
+                                ev,
+                                &mut session,
+                                &ctl_frame_tx,
+                                &data_frame_tx,
+                                &dispatch_done_tx,
+                            )
+                            .await
+                        {
+                            break 'session_loop;
                         }
                     }
 
@@ -946,16 +936,89 @@ impl Driver {
         }
     }
 
-    async fn handle_periodic_tick(
+    fn record_data_rx_activity(session: &mut SessionState, now: Instant) {
+        match session {
+            SessionState::Connected {
+                last_activity,
+                cscl,
+                ..
+            } => {
+                *last_activity = now;
+                cscl.record_rx_activity(now);
+            }
+            SessionState::Disconnecting {
+                cscl: Some(cscl), ..
+            } => {
+                cscl.record_rx_activity(now);
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_data_rx_event(
+        &mut self,
+        ev: DataRxEvent,
+        session: &mut SessionState,
+        ctl_frame_tx: &mpsc::Sender<Bytes>,
+        data_frame_tx: &mpsc::Sender<Bytes>,
+        dispatch_done_tx: &mpsc::Sender<(Option<u8>, Acceptance)>,
+    ) -> bool {
+        match ev {
+            DataRxEvent::Activity => {
+                Self::record_data_rx_activity(session, Instant::now());
+                true
+            }
+            DataRxEvent::Stats(stats) => {
+                self.update_telemetry(|s| {
+                    s.cscl_crc_errors = stats.crc_errors;
+                });
+                true
+            }
+            DataRxEvent::Frame(frame) => {
+                self.handle_cscl_frame(
+                    frame,
+                    session,
+                    ctl_frame_tx,
+                    data_frame_tx,
+                    dispatch_done_tx,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn handle_periodic_tick<W: AsyncWrite + Unpin>(
         &self,
         session: &mut SessionState,
-        ctl_writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        ctl_writer: &mut W,
         ctl_frame_tx: &mpsc::Sender<Bytes>,
         data_frame_tx: &mpsc::Sender<Bytes>,
         pending_connect_reply: &mut Option<oneshot::Sender<Result<()>>>,
         pending_disconnect_reply: &mut Option<oneshot::Sender<Result<()>>>,
     ) -> bool {
-        let now = Instant::now();
+        self.handle_periodic_tick_at(
+            Instant::now(),
+            session,
+            ctl_writer,
+            ctl_frame_tx,
+            data_frame_tx,
+            pending_connect_reply,
+            pending_disconnect_reply,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_periodic_tick_at<W: AsyncWrite + Unpin>(
+        &self,
+        now: Instant,
+        session: &mut SessionState,
+        ctl_writer: &mut W,
+        ctl_frame_tx: &mpsc::Sender<Bytes>,
+        data_frame_tx: &mpsc::Sender<Bytes>,
+        pending_connect_reply: &mut Option<oneshot::Sender<Result<()>>>,
+        pending_disconnect_reply: &mut Option<oneshot::Sender<Result<()>>>,
+    ) -> bool {
         match session {
             SessionState::Connected {
                 peer_callsign,
@@ -964,7 +1027,7 @@ impl Driver {
                 ..
             } => {
                 if let Some(idle_to) = self.config.idle_timeout
-                    && last_activity.elapsed() >= idle_to
+                    && now.saturating_duration_since(*last_activity) >= idle_to
                 {
                     info!("idle timeout reached for peer {peer_callsign}, issuing disconnect");
                     let _ = self.begin_graceful_disconnect(session, ctl_writer).await;
@@ -990,7 +1053,7 @@ impl Driver {
                     let mut retransmit_wire: Option<Bytes> = None;
 
                     if let Some(ref mut flight) = cscl.in_flight
-                        && flight.sent_at.elapsed() >= self.config.cscl.ack_rto
+                        && now.saturating_duration_since(flight.sent_at) >= self.config.cscl.ack_rto
                     {
                         if flight.retries < self.config.cscl.ack_max_retries {
                             flight.retries = flight.retries.saturating_add(1);
@@ -1054,8 +1117,8 @@ impl Driver {
                     && buffer_bytes == 0
                 {
                     let due = match cscl.ping_pending {
-                        None => cscl.last_rx_activity.elapsed() >= t_idle,
-                        Some((_, sent_at)) => sent_at.elapsed() >= t_idle,
+                        None => now.saturating_duration_since(cscl.last_rx_activity) >= t_idle,
+                        Some((_, sent_at)) => now.saturating_duration_since(sent_at) >= t_idle,
                     };
                     if due {
                         if cscl.ping_retries >= self.config.cscl.keepalive_max_retries {
@@ -1094,7 +1157,7 @@ impl Driver {
                     .config
                     .connect_timeout
                     .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
-                if entered_at.elapsed() >= connect_to {
+                if now.saturating_duration_since(*entered_at) >= connect_to {
                     warn!(
                         "Mercury connect handshake to {peer_callsign} timed out after {connect_to:?}; resetting to Disconnected"
                     );
@@ -1106,7 +1169,7 @@ impl Driver {
                 }
             }
             SessionState::Disconnecting { entered_at, .. }
-                if entered_at.elapsed()
+                if now.saturating_duration_since(*entered_at)
                     >= self
                         .config
                         .disconnect_timeout
@@ -1161,9 +1224,7 @@ impl Driver {
             }
         };
 
-        cscl.last_rx_activity = now;
-        cscl.ping_pending = None;
-        cscl.ping_retries = 0;
+        cscl.record_rx_activity(now);
 
         match frame {
             CsclFrame::Hello {
@@ -1316,7 +1377,7 @@ impl Driver {
                 }
             }
             CsclFrame::Pong { nonce: _ } => {
-                // `ping_pending` and `ping_retries` already cleared above on any valid frame.
+                // `ping_pending` and `ping_retries` already cleared on inbound byte activity / frame receipt.
             }
             CsclFrame::Backpressure { pause_ms } => {
                 if pause_ms == 0 {
@@ -2531,5 +2592,309 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn make_connected_session_with_pending_ping(
+        t_old: Instant,
+        ping_nonce: u16,
+        ping_retries: u8,
+    ) -> SessionState {
+        let mut cscl = Box::new(CsclSession::new());
+        cscl.last_rx_activity = t_old;
+        cscl.ping_pending = Some((ping_nonce, t_old));
+        cscl.ping_retries = ping_retries;
+        SessionState::Connected {
+            peer_callsign: "STATB".into(),
+            peer_node_id: NodeId::Dtn(hardy_bpv7::eid::DtnNodeId {
+                node_name: Box::from("statb"),
+            }),
+            last_activity: t_old,
+            cscl,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_data_rx_activity_resets_keepalive_state_and_prevents_teardown()
+    -> std::result::Result<(), &'static str> {
+        let mut driver = make_test_driver();
+        driver.config.idle_timeout = None;
+        let t_idle = driver
+            .config
+            .cscl
+            .keepalive_idle
+            .ok_or("default keepalive_idle must be enabled")?;
+        let max_retries = driver.config.cscl.keepalive_max_retries;
+        assert!(max_retries > 0);
+
+        let t_old = Instant::now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        let mut session = make_connected_session_with_pending_ping(t_old, 0x1234, max_retries);
+        let mut ctl_writer = Vec::new();
+        let (ctl_frame_tx, mut ctl_frame_rx) = mpsc::channel(8);
+        let (data_frame_tx, _data_frame_rx) = mpsc::channel(8);
+        let (dispatch_done_tx, _dispatch_done_rx) = mpsc::channel(8);
+        let mut pending_connect = None;
+        let mut pending_disconnect = None;
+
+        // Inbound byte activity clears pending ping + retries and updates timestamps.
+        let keep_running = driver
+            .handle_data_rx_event(
+                DataRxEvent::Activity,
+                &mut session,
+                &ctl_frame_tx,
+                &data_frame_tx,
+                &dispatch_done_tx,
+            )
+            .await;
+        assert!(keep_running);
+
+        let activity_at = match &session {
+            SessionState::Connected {
+                last_activity,
+                cscl,
+                ..
+            } => {
+                assert!(cscl.ping_pending.is_none());
+                assert_eq!(cscl.ping_retries, 0);
+                assert!(cscl.last_rx_activity > t_old);
+                assert_eq!(*last_activity, cscl.last_rx_activity);
+                cscl.last_rx_activity
+            }
+            _ => return Err("expected Connected session after DataRxEvent::Activity"),
+        };
+
+        // Real-clock tick immediately after activity must neither retry nor tear down.
+        let keep_running = driver
+            .handle_periodic_tick(
+                &mut session,
+                &mut ctl_writer,
+                &ctl_frame_tx,
+                &data_frame_tx,
+                &mut pending_connect,
+                &mut pending_disconnect,
+            )
+            .await;
+        assert!(keep_running);
+        assert!(ctl_writer.is_empty());
+        assert!(ctl_frame_rx.try_recv().is_err());
+
+        // Tick just before t_idle elapses from activity_at must also stay quiet.
+        let before_idle = activity_at + t_idle.saturating_sub(Duration::from_secs(1));
+        let keep_running = driver
+            .handle_periodic_tick_at(
+                before_idle,
+                &mut session,
+                &mut ctl_writer,
+                &ctl_frame_tx,
+                &data_frame_tx,
+                &mut pending_connect,
+                &mut pending_disconnect,
+            )
+            .await;
+        assert!(keep_running);
+        assert!(ctl_writer.is_empty());
+        assert!(ctl_frame_rx.try_recv().is_err());
+        match &session {
+            SessionState::Connected { cscl, .. } => {
+                assert!(cscl.ping_pending.is_none());
+                assert_eq!(cscl.ping_retries, 0);
+            }
+            _ => return Err("expected Connected session before t_idle elapsed"),
+        }
+
+        // Once a full t_idle passes without further bytes, a fresh PING probe starts at retry 1
+        // instead of immediately tearing down the link.
+        let at_idle = activity_at + t_idle;
+        let keep_running = driver
+            .handle_periodic_tick_at(
+                at_idle,
+                &mut session,
+                &mut ctl_writer,
+                &ctl_frame_tx,
+                &data_frame_tx,
+                &mut pending_connect,
+                &mut pending_disconnect,
+            )
+            .await;
+        assert!(keep_running);
+        assert!(ctl_writer.is_empty());
+
+        let fresh_nonce = match &session {
+            SessionState::Connected { cscl, .. } => {
+                assert_eq!(cscl.ping_retries, 1);
+                let Some((nonce, sent_at)) = cscl.ping_pending else {
+                    return Err("expected ping_pending to be populated on fresh PING");
+                };
+                assert_eq!(sent_at, at_idle);
+                nonce
+            }
+            _ => return Err("expected Connected session after fresh PING"),
+        };
+
+        let Ok(ping_wire) = ctl_frame_rx.try_recv() else {
+            return Err("expected FRAME_PING to be queued on control frame channel");
+        };
+        let mut decoder = CsclStreamDecoder::new(2048);
+        assert_eq!(
+            decoder.push_bytes(&ping_wire),
+            vec![CsclFrame::Ping { nonce: fresh_nonce }]
+        );
+
+        // Inbound byte activity clears the new pending PING, and a subsequent late FRAME_PONG
+        // must be safely ignored without error or state corruption.
+        assert!(
+            driver
+                .handle_data_rx_event(
+                    DataRxEvent::Activity,
+                    &mut session,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        match &session {
+            SessionState::Connected { cscl, .. } => {
+                assert!(cscl.ping_pending.is_none());
+                assert_eq!(cscl.ping_retries, 0);
+            }
+            _ => return Err("expected Connected session after second DataRxEvent::Activity"),
+        }
+        assert!(
+            driver
+                .handle_data_rx_event(
+                    DataRxEvent::Frame(CsclFrame::Pong { nonce: fresh_nonce }),
+                    &mut session,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+
+        match &session {
+            SessionState::Connected { cscl, .. } => {
+                assert!(cscl.ping_pending.is_none());
+                assert_eq!(cscl.ping_retries, 0);
+            }
+            _ => return Err("expected Connected session after late FRAME_PONG"),
+        }
+        assert!(ctl_frame_rx.try_recv().is_err());
+        assert!(ctl_writer.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_keepalive_tears_down_when_ping_unanswered_without_activity()
+    -> std::result::Result<(), &'static str> {
+        let mut driver = make_test_driver();
+        driver.config.idle_timeout = None;
+        let t_idle = driver
+            .config
+            .cscl
+            .keepalive_idle
+            .ok_or("default keepalive_idle must be enabled")?;
+        let max_retries = driver.config.cscl.keepalive_max_retries;
+
+        let t_old = Instant::now();
+        let mut session = make_connected_session_with_pending_ping(t_old, 0x1234, max_retries);
+        let mut ctl_writer = Vec::new();
+        let (ctl_frame_tx, mut ctl_frame_rx) = mpsc::channel(8);
+        let (data_frame_tx, _data_frame_rx) = mpsc::channel(8);
+        let mut pending_connect = None;
+        let mut pending_disconnect = None;
+
+        let keep_running = driver
+            .handle_periodic_tick_at(
+                t_old + t_idle,
+                &mut session,
+                &mut ctl_writer,
+                &ctl_frame_tx,
+                &data_frame_tx,
+                &mut pending_connect,
+                &mut pending_disconnect,
+            )
+            .await;
+
+        assert!(!keep_running);
+        assert!(matches!(session, SessionState::Disconnecting { .. }));
+        assert_eq!(ctl_writer.as_slice(), b"DISCONNECT\r");
+        assert!(ctl_frame_rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_data_rx_activity_and_late_pong_in_non_connected_states()
+    -> std::result::Result<(), &'static str> {
+        let mut driver = make_test_driver();
+        let (ctl_frame_tx, mut ctl_frame_rx) = mpsc::channel(8);
+        let (data_frame_tx, _data_frame_rx) = mpsc::channel(8);
+        let (dispatch_done_tx, _dispatch_done_rx) = mpsc::channel(8);
+
+        let t_old = Instant::now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let mut cscl = Box::new(CsclSession::new());
+        cscl.last_rx_activity = t_old;
+        cscl.ping_pending = Some((0xABCD, t_old));
+        cscl.ping_retries = 2;
+
+        let mut disconnecting = SessionState::Disconnecting {
+            peer_callsign: Some("STATB".into()),
+            peer_node_id: Some(NodeId::Dtn(hardy_bpv7::eid::DtnNodeId {
+                node_name: Box::from("statb"),
+            })),
+            entered_at: t_old,
+            cscl: Some(cscl),
+        };
+
+        assert!(
+            driver
+                .handle_data_rx_event(
+                    DataRxEvent::Activity,
+                    &mut disconnecting,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        match &disconnecting {
+            SessionState::Disconnecting {
+                cscl: Some(cscl), ..
+            } => {
+                assert!(cscl.ping_pending.is_none());
+                assert_eq!(cscl.ping_retries, 0);
+                assert!(cscl.last_rx_activity > t_old);
+            }
+            _ => return Err("expected Disconnecting session with active CSCL state"),
+        }
+
+        let mut disconnected = SessionState::Disconnected;
+        assert!(
+            driver
+                .handle_data_rx_event(
+                    DataRxEvent::Activity,
+                    &mut disconnected,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        assert!(
+            driver
+                .handle_data_rx_event(
+                    DataRxEvent::Frame(CsclFrame::Pong { nonce: 0xABCD }),
+                    &mut disconnected,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        assert_eq!(disconnected, SessionState::Disconnected);
+        assert!(ctl_frame_rx.try_recv().is_err());
+        Ok(())
     }
 }
