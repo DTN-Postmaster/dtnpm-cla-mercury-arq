@@ -10,7 +10,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 use tracing::{debug, error, info, trace, warn};
 
 use hardy_async::TaskPool;
@@ -125,6 +125,10 @@ pub enum DriverCommand {
     Disconnect { reply: oneshot::Sender<Result<()>> },
     /// Immediately abort any active call/session (`ABORT\rDISCONNECT\r`).
     Abort { reply: oneshot::Sender<Result<()>> },
+    /// Pause the driver (`PAUSED_BY_USER`): abort active TX/session, `LISTEN OFF\r`, reject inbound, reset backoff.
+    Pause { reply: oneshot::Sender<Result<()>> },
+    /// Resume the driver from `PAUSED_BY_USER`: `LISTEN ON\r`, reset backoff.
+    Resume { reply: oneshot::Sender<Result<()>> },
     /// Send a sanitized raw control command to the Mercury TNC.
     SendRawCommand {
         command: String,
@@ -269,6 +273,7 @@ pub struct Driver {
     heard_tx: broadcast::Sender<MercuryHeardEvent>,
     last_logged_snr: Option<f32>,
     last_logged_ptt: Option<bool>,
+    paused: bool,
 }
 
 impl Driver {
@@ -282,6 +287,7 @@ impl Driver {
         telemetry_tx: watch::Sender<MercuryDriverSnapshot>,
         event_tx: broadcast::Sender<MercuryEvent>,
         heard_tx: broadcast::Sender<MercuryHeardEvent>,
+        initial_paused: bool,
     ) -> tokio::task::JoinHandle<()> {
         if let Err(e) = config.validate_callsign() {
             error!("Mercury CLA callsign validation failed: {e}");
@@ -323,6 +329,7 @@ impl Driver {
             heard_tx,
             last_logged_snr: None,
             last_logged_ptt: None,
+            paused: initial_paused,
         };
         tokio::spawn(driver.run())
     }
@@ -621,42 +628,60 @@ impl Driver {
             self.config.cscl.effective_local_mru()
         );
 
-        let mut connect_retry_delay = Duration::from_millis(500);
+        let mut backoff = dtnpm_core::backoff::ExponentialBackoff::new(
+            dtnpm_core::backoff::BackoffConfig::with_bounds(
+                Duration::from_millis(500),
+                Duration::from_secs(5),
+                None,
+            ),
+        );
 
         'outer: loop {
+            while self.paused {
+                if !self
+                    .wait_offline_or_command(
+                        Duration::from_secs(3600),
+                        "Mercury CLA is paused or disabled",
+                        &mut backoff,
+                    )
+                    .await
+                {
+                    break 'outer;
+                }
+            }
             let (mut ctl_stream, data_stream) = match self.connect_mercury_ports().await {
                 Ok(streams) => {
-                    connect_retry_delay = Duration::from_millis(500);
+                    backoff.reset();
                     streams
                 }
                 Err(err) => {
+                    let delay = backoff.next_delay().unwrap_or(Duration::from_secs(5));
                     warn!(
                         "failed to connect to Mercury TNC: {err}. Retrying in {:?}",
-                        connect_retry_delay
+                        delay
                     );
                     if !self
-                        .wait_offline_or_command(connect_retry_delay, "Mercury TNC offline")
+                        .wait_offline_or_command(delay, "Mercury TNC offline", &mut backoff)
                         .await
                     {
                         break 'outer;
                     }
-                    connect_retry_delay = (connect_retry_delay * 2).min(Duration::from_secs(5));
                     continue 'outer;
                 }
             };
 
             if let Err(err) = self.init_mercury_tnc(&mut ctl_stream).await {
+                let delay = backoff.next_delay().unwrap_or(Duration::from_secs(5));
                 warn!(
                     "failed to initialize Mercury TNC via control port: {err}. Retrying in {:?}",
-                    connect_retry_delay
+                    delay
                 );
                 if !self
-                    .wait_offline_or_command(connect_retry_delay, "Mercury TNC init failed")
+                    .wait_offline_or_command(delay, "Mercury TNC init failed", &mut backoff)
                     .await
                 {
                     break 'outer;
                 }
-                connect_retry_delay = (connect_retry_delay * 2).min(Duration::from_secs(5));
                 continue 'outer;
             }
 
@@ -853,39 +878,50 @@ impl Driver {
         info!("Mercury ARQ CLA driver shutdown");
     }
 
-    async fn wait_offline_or_command(&mut self, delay: Duration, offline_msg: &str) -> bool {
-        tokio::select! {
-            _ = sleep(delay) => true,
-            cmd = self.cmd_rx.recv() => {
-                match cmd {
-                    Some(DriverCommand::Shutdown) | None => false,
-                    Some(DriverCommand::Connect { reply, .. }) => {
-                        let _ = reply.send(Err(Error::Control(offline_msg.into())));
-                        true
-                    }
-                    Some(DriverCommand::Disconnect { reply }) => {
-                        let _ = reply.send(Ok(()));
-                        true
-                    }
-                    Some(DriverCommand::Abort { reply }) => {
-                        let _ = reply.send(Ok(()));
-                        true
-                    }
-                    Some(DriverCommand::SendRawCommand { reply, .. }) => {
-                        let _ = reply.send(Err(Error::Control(offline_msg.into())));
-                        true
-                    }
-                    Some(DriverCommand::ForwardBundle { reply, .. }) => {
-                        let _ = reply.send(Err(Error::Control(offline_msg.into())));
-                        true
-                    }
-                    Some(DriverCommand::IsConnected { reply }) => {
-                        let _ = reply.send(false);
-                        true
-                    }
-                    Some(DriverCommand::RegisterPeer { peer }) => {
-                        let _ = self.cache_peer(&peer.callsign, Some(peer.effective_node_id()));
-                        true
+    async fn wait_offline_or_command(
+        &mut self,
+        delay: Duration,
+        offline_msg: &str,
+        backoff: &mut dtnpm_core::backoff::ExponentialBackoff,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + delay;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return true,
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(DriverCommand::Shutdown) | None => return false,
+                        Some(DriverCommand::Connect { reply, .. }) => {
+                            let _ = reply.send(Err(Error::Control(offline_msg.into())));
+                        }
+                        Some(DriverCommand::Disconnect { reply })
+                        | Some(DriverCommand::Abort { reply }) => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        Some(DriverCommand::Pause { reply }) => {
+                            self.paused = true;
+                            backoff.reset();
+                            let _ = reply.send(Ok(()));
+                            return true;
+                        }
+                        Some(DriverCommand::Resume { reply }) => {
+                            self.paused = false;
+                            backoff.reset();
+                            let _ = reply.send(Ok(()));
+                            return true;
+                        }
+                        Some(DriverCommand::SendRawCommand { reply, .. }) => {
+                            let _ = reply.send(Err(Error::Control(offline_msg.into())));
+                        }
+                        Some(DriverCommand::ForwardBundle { reply, .. }) => {
+                            let _ = reply.send(Err(Error::Control(offline_msg.into())));
+                        }
+                        Some(DriverCommand::IsConnected { reply }) => {
+                            let _ = reply.send(false);
+                        }
+                        Some(DriverCommand::RegisterPeer { peer }) => {
+                            let _ = self.cache_peer(&peer.callsign, Some(peer.effective_node_id()));
+                        }
                     }
                 }
             }
@@ -1303,6 +1339,12 @@ impl Driver {
                 node_id,
                 reply,
             } => {
+                if self.paused {
+                    let _ = reply.send(Err(Error::Control(
+                        "Mercury CLA is paused or disabled".into(),
+                    )));
+                    return true;
+                }
                 let upper_call = normalize_callsign(&callsign);
                 let mycall = normalize_callsign(&self.config.my_callsign);
                 if !is_valid_callsign(&upper_call) || !is_valid_callsign(&mycall) {
@@ -1368,6 +1410,36 @@ impl Driver {
                     s.has_pending_transfers = false;
                     s.ptt_tx = false;
                 });
+                let _ = reply.send(Ok(()));
+            }
+
+            DriverCommand::Pause { reply } => {
+                self.paused = true;
+                self.fail_pending_transfers(session).await;
+                self.remove_active_session_peer(session).await;
+                let _ = ctl_writer
+                    .write_all(b"ABORT\rDISCONNECT\rLISTEN OFF\r")
+                    .await;
+                let _ = ctl_writer.flush().await;
+                *session = SessionState::Disconnected;
+                if let Some(pending) = pending_connect_reply.take() {
+                    let _ = pending.send(Err(Error::ConnectionFailed));
+                }
+                self.update_telemetry(|s| {
+                    s.connected_peer = None;
+                    s.connecting_peer = None;
+                    s.peer_mru = None;
+                    s.backpressure_active = false;
+                    s.has_pending_transfers = false;
+                    s.ptt_tx = false;
+                });
+                let _ = reply.send(Ok(()));
+            }
+
+            DriverCommand::Resume { reply } => {
+                self.paused = false;
+                let _ = ctl_writer.write_all(b"LISTEN ON\r").await;
+                let _ = ctl_writer.flush().await;
                 let _ = reply.send(Ok(()));
             }
 
@@ -1494,9 +1566,14 @@ impl Driver {
         } else {
             ""
         };
+        let listen_cmd = if self.paused {
+            "LISTEN OFF\r"
+        } else {
+            "LISTEN ON\r"
+        };
         let setup = format!(
-            "MYCALL {}\rBW{}\rLISTEN ON\r{}",
-            mycall, self.config.bandwidth, monitor_cmd
+            "MYCALL {}\rBW{}\r{}{}",
+            mycall, self.config.bandwidth, listen_cmd, monitor_cmd
         );
         ctl.write_all(setup.as_bytes()).await?;
         ctl.flush().await?;
@@ -1657,6 +1734,11 @@ impl Driver {
         pending_disconnect_reply: &mut Option<oneshot::Sender<Result<()>>>,
     ) {
         if line.starts_with("CONNECTED") {
+            if self.paused {
+                warn!("rejecting inbound CONNECTED while Mercury CLA is paused/disabled: {line}");
+                let _ = ctl_frame_tx.try_send(Bytes::from_static(b"ABORT\rDISCONNECT\r"));
+                return;
+            }
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() < 3 {
                 warn!("ignoring malformed CONNECTED control frame: {line}");
@@ -1986,6 +2068,7 @@ mod tests {
             heard_tx,
             last_logged_snr: None,
             last_logged_ptt: None,
+            paused: false,
         }
     }
 
@@ -2239,5 +2322,31 @@ mod tests {
             )
             .await;
         assert!(heard_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_paused_driver_rejects_inbound_connected() {
+        let mut driver = make_test_driver();
+        driver.paused = true;
+        let (ctl_frame_tx, mut ctl_frame_rx) = mpsc::channel(8);
+        let mut pending_connect = None;
+        let mut pending_disconnect = None;
+        let mut session = SessionState::Disconnected;
+
+        driver
+            .handle_ctl_line(
+                "CONNECTED F4JXQ STATB 2400",
+                &mut session,
+                &ctl_frame_tx,
+                &mut pending_connect,
+                &mut pending_disconnect,
+            )
+            .await;
+
+        assert!(matches!(session, SessionState::Disconnected));
+        let sent = ctl_frame_rx
+            .try_recv()
+            .expect("expected ABORT\\rDISCONNECT\\r");
+        assert_eq!(sent.as_ref(), b"ABORT\rDISCONNECT\r");
     }
 }

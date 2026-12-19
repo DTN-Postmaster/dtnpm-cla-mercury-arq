@@ -37,6 +37,7 @@ pub struct MercuryCla {
     event_tx: broadcast::Sender<MercuryEvent>,
     heard_tx: broadcast::Sender<MercuryHeardEvent>,
     inner: Arc<RwLock<Option<ClaInner>>>,
+    initial_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MercuryCla {
@@ -50,7 +51,14 @@ impl MercuryCla {
             event_tx,
             heard_tx,
             inner: Arc::new(RwLock::new(None)),
+            initial_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Configures whether the driver starts dormant/paused before `on_register` is called.
+    pub fn set_initial_paused(&self, paused: bool) {
+        self.initial_paused
+            .store(paused, std::sync::atomic::Ordering::Release);
     }
 
     /// Subscribes to structured CSCL + Mercury TNC events (`TNC`, `CSCL`).
@@ -200,6 +208,51 @@ impl MercuryCla {
         }
     }
 
+    /// Pauses the driver (`PAUSED_BY_USER`): aborts active TX/session, sends `LISTEN OFF\r`,
+    /// rejects inbound connections, and resets reconnect backoff.
+    pub async fn pause(&self) -> Result<()> {
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard.as_ref().ok_or(Error::NotRegistered)?;
+            inner.cmd_tx.clone()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            cmd_tx
+                .send(DriverCommand::Pause { reply: reply_tx })
+                .await
+                .map_err(|_| Error::DriverClosed)?;
+            reply_rx.await.map_err(|_| Error::DriverClosed)?
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(Error::Timeout),
+        }
+    }
+
+    /// Resumes the driver from `PAUSED_BY_USER`, re-enabling `LISTEN ON\r` and resetting backoff.
+    pub async fn resume(&self) -> Result<()> {
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard.as_ref().ok_or(Error::NotRegistered)?;
+            inner.cmd_tx.clone()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            cmd_tx
+                .send(DriverCommand::Resume { reply: reply_tx })
+                .await
+                .map_err(|_| Error::DriverClosed)?;
+            reply_rx.await.map_err(|_| Error::DriverClosed)?
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(Error::Timeout),
+        }
+    }
+
     /// Sends a sanitized raw control command to the Mercury TNC.
     pub async fn send_raw_command(&self, command: &str) -> Result<()> {
         let trimmed = command.trim();
@@ -275,6 +328,8 @@ impl Cla for MercuryCla {
             telemetry_tx,
             self.event_tx.clone(),
             self.heard_tx.clone(),
+            self.initial_paused
+                .load(std::sync::atomic::Ordering::Acquire),
         );
 
         let mut inner_guard = self.inner.write().await;

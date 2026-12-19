@@ -1276,3 +1276,52 @@ async fn test_cscl_disconnect_drain_receives_data_and_ack_before_disconnected() 
 
     cla.on_unregister().await;
 }
+
+#[tokio::test]
+async fn test_initial_paused_and_immediate_resume_connects() {
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_addr = ctl_listener.local_addr().unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig::default(),
+        monitor_beacons: false,
+    };
+
+    let cla = MercuryCla::new(config);
+    cla.set_initial_paused(true);
+
+    let sink = MockSink::new();
+    cla.on_register(Box::new(sink), &[], None).await;
+
+    // While paused, the driver must not connect to the TNC ports.
+    let pre_resume = tokio::time::timeout(Duration::from_millis(120), ctl_listener.accept()).await;
+    assert!(
+        pre_resume.is_err(),
+        "driver must not connect while initial_paused is true"
+    );
+
+    // Resuming must break out of the 3600s dormant wait immediately and connect.
+    cla.resume().await.expect("resume succeeds");
+    let (ctl_res, data_res) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(ctl_listener.accept(), data_listener.accept())
+    })
+    .await
+    .expect("driver should connect immediately after resume");
+    assert!(ctl_res.is_ok());
+    assert!(data_res.is_ok());
+
+    cla.pause().await.expect("pause succeeds");
+    cla.on_unregister().await;
+}
