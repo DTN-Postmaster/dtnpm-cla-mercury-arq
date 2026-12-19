@@ -73,11 +73,19 @@ fn default_bandwidth() -> u32 {
 }
 
 fn default_connect_timeout() -> Duration {
-    Duration::from_secs(180)
+    Duration::from_secs(60)
+}
+
+fn default_connect_timeout_opt() -> Option<Duration> {
+    Some(default_connect_timeout())
 }
 
 fn default_grace_period() -> Duration {
-    Duration::from_secs(30)
+    Duration::from_secs(60)
+}
+
+fn default_grace_period_opt() -> Option<Duration> {
+    Some(default_grace_period())
 }
 
 fn default_idle_timeout() -> Option<Duration> {
@@ -86,6 +94,10 @@ fn default_idle_timeout() -> Option<Duration> {
 
 fn default_disconnect_timeout() -> Duration {
     Duration::from_secs(90)
+}
+
+fn default_disconnect_timeout_opt() -> Option<Duration> {
+    Some(default_disconnect_timeout())
 }
 
 fn default_local_mru() -> u16 {
@@ -150,7 +162,7 @@ pub struct CsclConfig {
     #[cfg_attr(feature = "serde", serde(default = "default_ack_max_retries"))]
     pub ack_max_retries: u8,
 
-    /// Idle interval before sending `FRAME_PING` keepalive (default: 60s; `None` disables).
+    /// Idle interval before sending `FRAME_PING` keepalive (default: 120s; `None` disables).
     #[cfg_attr(
         feature = "serde",
         serde(
@@ -164,7 +176,7 @@ pub struct CsclConfig {
     #[cfg_attr(feature = "serde", serde(default = "default_keepalive_max_retries"))]
     pub keepalive_max_retries: u8,
 
-    /// Pause duration (ms) advertised in `FRAME_BACKPRESSURE` when inbound queue nears capacity (default: 5000ms).
+    /// Pause duration (ms) advertised in `FRAME_BACKPRESSURE` when inbound queue nears capacity (default: 15000ms).
     #[cfg_attr(feature = "serde", serde(default = "default_backpressure_pause_ms"))]
     pub backpressure_pause_ms: u16,
 }
@@ -263,24 +275,33 @@ pub struct Config {
     /// ARQ bandwidth in Hz (e.g. 500, 2300, 2750; default 2300).
     pub bandwidth: u32,
 
-    /// Connect handshake timeout (default: 3min).
+    /// Connect handshake timeout (default: 60s).
     #[cfg_attr(
         feature = "serde",
-        serde(with = "dtnpm_core::duration::serde_duration_opt", default)
+        serde(
+            with = "dtnpm_core::duration::serde_duration_opt",
+            default = "default_connect_timeout_opt"
+        )
     )]
     pub connect_timeout: Option<Duration>,
 
-    /// Grace period after contact duration expires to drain an in-flight bundle (default: 30s).
+    /// Grace period after contact duration expires to drain an in-flight bundle (default: 60s).
     #[cfg_attr(
         feature = "serde",
-        serde(with = "dtnpm_core::duration::serde_duration_opt", default)
+        serde(
+            with = "dtnpm_core::duration::serde_duration_opt",
+            default = "default_grace_period_opt"
+        )
     )]
     pub grace_period: Option<Duration>,
 
     /// Timeout waiting for Mercury `DISCONNECTED` during deferred ARQ drain (default: 90s).
     #[cfg_attr(
         feature = "serde",
-        serde(with = "dtnpm_core::duration::serde_duration_opt", default)
+        serde(
+            with = "dtnpm_core::duration::serde_duration_opt",
+            default = "default_disconnect_timeout_opt"
+        )
     )]
     pub disconnect_timeout: Option<Duration>,
 
@@ -314,9 +335,9 @@ impl Default for Config {
             control_addr: default_control_addr(),
             data_addr: default_data_addr(),
             bandwidth: default_bandwidth(),
-            connect_timeout: Some(default_connect_timeout()),
-            grace_period: Some(default_grace_period()),
-            disconnect_timeout: Some(default_disconnect_timeout()),
+            connect_timeout: default_connect_timeout_opt(),
+            grace_period: default_grace_period_opt(),
+            disconnect_timeout: default_disconnect_timeout_opt(),
             idle_timeout: default_idle_timeout(),
             peers: Vec::new(),
             cscl: CsclConfig::default(),
@@ -400,5 +421,166 @@ mod tests {
             cfg.validate_callsign(),
             Err(crate::Error::InvalidCallsign(_))
         ));
+    }
+
+    #[test]
+    fn test_default_config_matches_adr_0003() {
+        let cfg = Config::default();
+        assert_eq!(cfg.connect_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(cfg.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(cfg.disconnect_timeout, Some(Duration::from_secs(90)));
+        assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(cfg.cscl.local_mru, 2048);
+        assert!(cfg.cscl.ack_enabled);
+        assert_eq!(cfg.cscl.ack_rto, Duration::from_secs(180));
+        assert_eq!(cfg.cscl.ack_max_retries, 3);
+        assert_eq!(cfg.cscl.keepalive_idle, Some(Duration::from_secs(120)));
+        assert_eq!(cfg.cscl.keepalive_max_retries, 3);
+        assert_eq!(cfg.cscl.backpressure_pause_ms, 15_000);
+    }
+
+    #[cfg(feature = "cli")]
+    fn assert_default_fields_except_callsign(parsed: &Config, expected: &Config) {
+        assert_eq!(parsed.require_callsign, expected.require_callsign);
+        assert_eq!(parsed.control_addr, expected.control_addr);
+        assert_eq!(parsed.data_addr, expected.data_addr);
+        assert_eq!(parsed.bandwidth, expected.bandwidth);
+        assert_eq!(parsed.connect_timeout, Some(Duration::from_secs(60)));
+        assert_eq!(parsed.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(parsed.disconnect_timeout, Some(Duration::from_secs(90)));
+        assert_eq!(parsed.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(parsed.connect_timeout, expected.connect_timeout);
+        assert_eq!(parsed.grace_period, expected.grace_period);
+        assert_eq!(parsed.disconnect_timeout, expected.disconnect_timeout);
+        assert_eq!(parsed.idle_timeout, expected.idle_timeout);
+        assert_eq!(parsed.peers, expected.peers);
+        assert_eq!(parsed.cscl, expected.cscl);
+        assert_eq!(parsed.monitor_beacons, expected.monitor_beacons);
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_yaml_omitted_timeouts_match_config_default() -> Result<(), yaml_serde::Error> {
+        let expected = Config::default();
+
+        let empty: Config = yaml_serde::from_str("{}\n")?;
+        assert_eq!(empty.my_callsign, expected.my_callsign);
+        assert_default_fields_except_callsign(&empty, &expected);
+
+        let minimal: Config = yaml_serde::from_str("my-callsign: F4JXQ\n")?;
+        assert_eq!(minimal.my_callsign, "F4JXQ");
+        assert_default_fields_except_callsign(&minimal, &expected);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_yaml_explicit_null_and_values_override_defaults() -> Result<(), yaml_serde::Error> {
+        let null_yaml = "\
+connect-timeout: null
+grace-period: null
+disconnect-timeout: null
+idle-timeout: null
+cscl:
+  keepalive-idle: null
+";
+        let parsed_null: Config = yaml_serde::from_str(null_yaml)?;
+        assert_eq!(parsed_null.connect_timeout, None);
+        assert_eq!(parsed_null.grace_period, None);
+        assert_eq!(parsed_null.disconnect_timeout, None);
+        assert_eq!(parsed_null.idle_timeout, None);
+        assert_eq!(parsed_null.cscl.keepalive_idle, None);
+
+        let custom_yaml = "\
+connect-timeout: 45s
+grace-period: 15s
+disconnect-timeout: 30s
+idle-timeout: 5min
+cscl:
+  keepalive-idle: 90s
+";
+        let parsed_custom: Config = yaml_serde::from_str(custom_yaml)?;
+        assert_eq!(parsed_custom.connect_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(parsed_custom.grace_period, Some(Duration::from_secs(15)));
+        assert_eq!(
+            parsed_custom.disconnect_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(parsed_custom.idle_timeout, Some(Duration::from_secs(300)));
+        assert_eq!(
+            parsed_custom.cscl.keepalive_idle,
+            Some(Duration::from_secs(90))
+        );
+
+        let partial_yaml = "connect-timeout: 45s\n";
+        let parsed_partial: Config = yaml_serde::from_str(partial_yaml)?;
+        assert_eq!(
+            parsed_partial.connect_timeout,
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(parsed_partial.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(
+            parsed_partial.disconnect_timeout,
+            Some(Duration::from_secs(90))
+        );
+
+        Ok(())
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_toml_omitted_timeouts_match_config_default() -> Result<(), toml::de::Error> {
+        let expected = Config::default();
+
+        let empty: Config = toml::from_str("")?;
+        assert_eq!(empty.my_callsign, expected.my_callsign);
+        assert_default_fields_except_callsign(&empty, &expected);
+
+        let minimal: Config = toml::from_str("my-callsign = \"F4JXQ\"\n")?;
+        assert_eq!(minimal.my_callsign, "F4JXQ");
+        assert_default_fields_except_callsign(&minimal, &expected);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_toml_explicit_values_override_defaults() -> Result<(), toml::de::Error> {
+        let custom_toml = "\
+connect-timeout = \"45s\"
+grace-period = \"15s\"
+disconnect-timeout = \"30s\"
+idle-timeout = \"5min\"
+
+[cscl]
+keepalive-idle = \"90s\"
+";
+        let parsed_custom: Config = toml::from_str(custom_toml)?;
+        assert_eq!(parsed_custom.connect_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(parsed_custom.grace_period, Some(Duration::from_secs(15)));
+        assert_eq!(
+            parsed_custom.disconnect_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(parsed_custom.idle_timeout, Some(Duration::from_secs(300)));
+        assert_eq!(
+            parsed_custom.cscl.keepalive_idle,
+            Some(Duration::from_secs(90))
+        );
+
+        let partial_toml = "grace-period = \"20s\"\n";
+        let parsed_partial: Config = toml::from_str(partial_toml)?;
+        assert_eq!(
+            parsed_partial.connect_timeout,
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(parsed_partial.grace_period, Some(Duration::from_secs(20)));
+        assert_eq!(
+            parsed_partial.disconnect_timeout,
+            Some(Duration::from_secs(90))
+        );
+
+        Ok(())
     }
 }
