@@ -1326,6 +1326,40 @@ async fn test_initial_paused_and_immediate_resume_connects() {
     cla.on_unregister().await;
 }
 
+async fn read_ctl_until(
+    ctl_sock: &mut tokio::net::TcpStream,
+    expected: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 256];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !buf.windows(expected.len()).any(|w| w == expected) {
+            let n = ctl_sock.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "control socket closed before receiving {:?}",
+                        String::from_utf8_lossy(expected)
+                    ),
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "timed out waiting for {:?}",
+                String::from_utf8_lossy(expected)
+            ),
+        )
+    })?
+}
+
 #[tokio::test]
 async fn test_paused_inbound_connected_aborts_on_control_socket_only()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1363,40 +1397,6 @@ async fn test_paused_inbound_connected_aborts_on_control_socket_only()
     let (mut ctl_sock, _) = ctl_accept?;
     let (mut data_sock, _) = data_accept?;
 
-    async fn read_ctl_until(
-        ctl_sock: &mut tokio::net::TcpStream,
-        expected: &[u8],
-    ) -> std::io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 256];
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !buf.windows(expected.len()).any(|w| w == expected) {
-                let n = ctl_sock.read(&mut tmp).await?;
-                if n == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "control socket closed before receiving {:?}",
-                            String::from_utf8_lossy(expected)
-                        ),
-                    ));
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            Ok(buf)
-        })
-        .await
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "timed out waiting for {:?}",
-                    String::from_utf8_lossy(expected)
-                ),
-            )
-        })?
-    }
-
     // Drain initial TNC setup (`MYCALL ...\rBW...\rLISTEN ON\r`).
     let _ = read_ctl_until(&mut ctl_sock, b"LISTEN ON\r").await?;
 
@@ -1422,6 +1422,196 @@ async fn test_paused_inbound_connected_aborts_on_control_socket_only()
         "expected zero bytes on CSCL data socket while paused, got {data_read:?}"
     );
     assert!(!cla.is_connected().await);
+
+    cla.on_unregister().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_on_register_bpa_max_bundle_size_clamps_hello_and_rx_decoder_only()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::num::NonZeroU64;
+
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let data_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let ctl_addr = ctl_listener.local_addr()?;
+    let data_addr = data_listener.local_addr()?;
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig {
+            local_mru: 2048,
+            max_tx_mru: None,
+            keepalive_idle: None,
+            ..CsclConfig::default()
+        },
+        monitor_beacons: false,
+    };
+
+    let cla = MercuryCla::new(config);
+    // Pre-registration declaration reflects configured local_mru (2048).
+    assert_eq!(cla.cla_init().max_bundle_size, NonZeroU64::new(2048));
+
+    let sink = MockSink::new();
+    let received_bundles = sink.received_bundles.clone();
+    // BPA folds a tighter 512-byte receive cap at registration.
+    cla.on_register(Box::new(sink), &[], NonZeroU64::new(512))
+        .await;
+
+    let (ctl_accept, data_accept) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(ctl_listener.accept(), data_listener.accept())
+    })
+    .await?;
+    let (mut ctl_sock, _) = ctl_accept?;
+    let (mut data_sock, _) = data_accept?;
+
+    async fn read_cscl_frame_timeout<R: AsyncReadExt + Unpin>(
+        reader: &mut R,
+        decoder: &mut CsclStreamDecoder,
+    ) -> std::io::Result<CsclFrame> {
+        let mut buf = [0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while waiting for CSCL frame",
+                    ));
+                }
+                let frames = decoder.push_bytes(&buf[..n]);
+                if let Some(frame) = frames.into_iter().next() {
+                    return Ok(frame);
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "CSCL frame read timed out")
+        })?
+    }
+
+    // Drain initial TNC setup (`MYCALL STATA\rBW2300\rLISTEN ON\r`).
+    let _ = read_ctl_until(&mut ctl_sock, b"LISTEN ON\r").await?;
+
+    // Establish an inbound session from STATB.
+    ctl_sock.write_all(b"CONNECTED STATB STATA 2300\r").await?;
+    ctl_sock.flush().await?;
+
+    let mut decoder = CsclStreamDecoder::new(2048);
+
+    // Driver MUST advertise the BPA-clamped receive MRU (512 B) in FRAME_HELLO.
+    let hello = read_cscl_frame_timeout(&mut data_sock, &mut decoder).await?;
+    assert_eq!(
+        hello,
+        CsclFrame::Hello {
+            version: CSCL_VERSION,
+            reply_req: true,
+            local_mru: 512,
+            node_eid: None,
+        }
+    );
+
+    // Peer advertises a 2048 B MRU so outbound transfers up to 2048 B remain allowed.
+    let peer_hello = encode_frame(&CsclFrame::Hello {
+        version: CSCL_VERSION,
+        reply_req: false,
+        local_mru: 2048,
+        node_eid: Some("dtn://statb/".to_string()),
+    });
+    data_sock.write_all(&peer_hello).await?;
+
+    // Send a 513-byte inbound frame (over clamped 512 B receive MRU) followed by a valid 512-byte
+    // frame: CsclStreamDecoder must silently discard seq=1 and dispatch/ACK only seq=2.
+    let over_rx = encode_frame(&CsclFrame::Data {
+        ack_req: true,
+        seq: 1,
+        payload: Bytes::from(vec![0xEE; 513]),
+    });
+    let ok_rx_payload = Bytes::from(vec![0x42; 512]);
+    let ok_rx = encode_frame(&CsclFrame::Data {
+        ack_req: true,
+        seq: 2,
+        payload: ok_rx_payload.clone(),
+    });
+    data_sock.write_all(&over_rx).await?;
+    data_sock.write_all(&ok_rx).await?;
+    data_sock.flush().await?;
+
+    let ack = read_cscl_frame_timeout(&mut data_sock, &mut decoder).await?;
+    assert_eq!(ack, CsclFrame::Ack { seq: 2 });
+
+    {
+        let rx = received_bundles.lock().await;
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0], ok_rx_payload);
+    }
+
+    // Outbound forward() MUST still permit 1024 B (> 512 B receive cap, <= 2048 B max_tx_mru).
+    let peer_b = dtnpm_cla_mercury_arq::callsign_to_cla_address("STATB");
+    let bundle_id = Id {
+        source: "dtn://stata/".parse()?,
+        timestamp: CreationTimestamp::now(),
+        fragment_info: None,
+    };
+    let outbound_payload = Bytes::from(vec![0xAB; 1024]);
+    let mut outbound_stream = outbound_payload.clone();
+    let forward_res = cla
+        .forward(
+            None,
+            &peer_b,
+            &bundle_id,
+            u64::try_from(outbound_payload.len())?,
+            &mut outbound_stream,
+        )
+        .await?;
+    assert!(matches!(forward_res, ForwardBundleResult::Accepted));
+
+    let tx_frame = read_cscl_frame_timeout(&mut data_sock, &mut decoder).await?;
+    let (tx_ack_req, tx_seq, tx_payload) = match tx_frame {
+        CsclFrame::Data {
+            ack_req,
+            seq,
+            payload,
+        } => (ack_req, seq, payload),
+        other => {
+            return Err(format!("expected outbound FRAME_DATA, got {other:?}").into());
+        }
+    };
+    assert!(tx_ack_req);
+    assert_eq!(tx_payload, outbound_payload);
+    data_sock
+        .write_all(&encode_frame(&CsclFrame::Ack { seq: tx_seq }))
+        .await?;
+
+    // Outbound forward() still enforces effective_max_tx_mru() == 2048.
+    let mut empty_stream = Bytes::new();
+    let over_tx_res = cla
+        .forward(None, &peer_b, &bundle_id, 2049, &mut empty_stream)
+        .await;
+    let over_tx_err = match over_tx_res {
+        Err(err) => err,
+        Ok(_) => return Err("expected PayloadTooLarge for 2049-byte outbound bundle".into()),
+    };
+    assert!(
+        matches!(
+            over_tx_err,
+            hardy_bpa::cla::Error::PayloadTooLarge {
+                size: 2049,
+                max: 2048
+            }
+        ),
+        "expected PayloadTooLarge(size=2049, max=2048), got {over_tx_err:?}"
+    );
 
     cla.on_unregister().await;
     Ok(())

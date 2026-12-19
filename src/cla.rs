@@ -74,6 +74,14 @@ impl MercuryCla {
     }
 
     /// Returns the initialisation parameters for registering this CLA with the BPA.
+    ///
+    /// Declares `max_bundle_size` from [`crate::CsclConfig::effective_local_mru`] as this CLA's
+    /// pre-registration inbound receive limit (per `hardy_bpa::cla::ClaInit`, the BPA folds it
+    /// with its own cap and reports the effective receive limit back via [`Cla::on_register`],
+    /// where `MercuryCla` clamps its advertised `FRAME_HELLO` MRU and `CsclStreamDecoder` bound).
+    /// Outbound forwarding is not gated by `ClaInit::max_bundle_size`; [`Cla::forward`]
+    /// independently enforces [`crate::CsclConfig::effective_max_tx_mru`] (and active sessions
+    /// further cap outbound transfers to `min(effective_max_tx_mru(), peer_mru)`).
     #[must_use]
     pub fn cla_init(&self) -> ClaInit {
         ClaInit {
@@ -304,13 +312,40 @@ impl MercuryCla {
     }
 }
 
+/// Returns a driver configuration whose CSCL inbound receive MRU (`local_mru`) is clamped to
+/// the BPA-negotiated `max_bundle_size` cap while preserving `effective_max_tx_mru()`.
+fn clamp_driver_receive_mru(config: &Config, max_bundle_size: Option<NonZeroU64>) -> Config {
+    let mut driver_config = config.clone();
+    let Some(cap) = max_bundle_size else {
+        return driver_config;
+    };
+
+    let configured_rx = driver_config.cscl.effective_local_mru();
+    let configured_tx = driver_config.cscl.effective_max_tx_mru();
+    let clamped_rx =
+        u16::try_from(cap.get().min(u64::from(configured_rx))).unwrap_or(configured_rx);
+    if clamped_rx < configured_rx {
+        info!(
+            configured_local_mru = configured_rx,
+            bpa_max_bundle_size = cap.get(),
+            effective_local_mru = clamped_rx,
+            "clamping Mercury CSCL receive MRU to BPA max_bundle_size"
+        );
+        // Pin max_tx_mru before lowering local_mru so implicit max_tx_mru (None / Some(0))
+        // does not unintentionally shrink the outbound forwarding limit.
+        driver_config.cscl.max_tx_mru = Some(configured_tx);
+        driver_config.cscl.local_mru = clamped_rx;
+    }
+    driver_config
+}
+
 #[async_trait]
 impl Cla for MercuryCla {
     async fn on_register(
         &self,
         sink: Box<dyn Sink>,
         node_ids: &[NodeId],
-        _max_bundle_size: Option<NonZeroU64>,
+        max_bundle_size: Option<NonZeroU64>,
     ) {
         info!("registering Mercury ARQ CLA with BPA");
         let sink: Arc<dyn Sink> = sink.into();
@@ -318,9 +353,10 @@ impl Cla for MercuryCla {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (telemetry_tx, telemetry_rx) = watch::channel(MercuryDriverSnapshot::default());
         let local_node_id = node_ids.first().cloned();
+        let driver_config = clamp_driver_receive_mru(&self.config, max_bundle_size);
 
         let driver_handle = Driver::spawn(
-            self.config.clone(),
+            driver_config,
             local_node_id,
             sink.clone(),
             tasks.clone(),
@@ -408,5 +444,309 @@ impl Cla for MercuryCla {
             Ok(Err(e)) => Err(hardy_bpa::cla::Error::from(e)),
             Err(_) => Err(hardy_bpa::cla::Error::Disconnected),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use bytes::Bytes;
+    use hardy_bpa::cla::{Acceptance, TransferOutcome};
+    use hardy_bpv7::creation_timestamp::CreationTimestamp;
+
+    use super::*;
+    use crate::config::CsclConfig;
+    use crate::driver::callsign_to_cla_address;
+
+    struct NoopSink;
+
+    #[async_trait]
+    impl Sink for NoopSink {
+        async fn unregister(&self) {}
+
+        async fn add_peer(&self, _address: ClaAddress, _node_ids: &[NodeId]) -> ClaResult<bool> {
+            Ok(true)
+        }
+
+        async fn remove_peer(&self, _address: &ClaAddress) -> ClaResult<bool> {
+            Ok(true)
+        }
+
+        async fn dispatch(
+            &self,
+            _source_node: Option<&NodeId>,
+            _cla_address: Option<&ClaAddress>,
+            _bundle: &mut dyn Receiver<Segment>,
+        ) -> ClaResult<Acceptance> {
+            Ok(Acceptance::Accepted)
+        }
+
+        async fn transfer_outcome(&self, _bundle: &Id, _outcome: TransferOutcome) -> ClaResult<()> {
+            Ok(())
+        }
+    }
+
+    async fn install_fake_driver(cla: &MercuryCla) -> Arc<Mutex<Vec<usize>>> {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let (_telemetry_tx, telemetry_rx) = watch::channel(MercuryDriverSnapshot::default());
+        let forwarded_lens = Arc::new(Mutex::new(Vec::new()));
+        let recorded = forwarded_lens.clone();
+
+        let driver_handle = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    DriverCommand::ForwardBundle { data, reply, .. } => {
+                        if let Ok(mut guard) = recorded.lock() {
+                            guard.push(data.len());
+                        }
+                        let _ = reply.send(Ok(ForwardBundleResult::Accepted));
+                    }
+                    DriverCommand::Shutdown => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let mut inner_guard = cla.inner.write().await;
+        *inner_guard = Some(ClaInner {
+            sink: Arc::new(NoopSink),
+            tasks: Arc::new(TaskPool::new()),
+            cmd_tx,
+            telemetry_rx,
+            _driver_handle: driver_handle,
+        });
+        forwarded_lens
+    }
+
+    async fn assert_directional_mru_limits(
+        cscl: CsclConfig,
+        expected_rx: u64,
+        expected_tx: u64,
+        extra_allowed_tx_len: Option<u64>,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let cfg = Config {
+            my_callsign: "STATA".to_string(),
+            cscl,
+            ..Config::default()
+        };
+        let cla = MercuryCla::new(cfg);
+
+        // ClaInit::max_bundle_size declares the inbound receive limit (effective_local_mru).
+        let init = cla.cla_init();
+        assert_eq!(init.address_type, None);
+        assert_eq!(init.lane_count, NonZeroU32::new(1));
+        assert_eq!(init.max_bundle_size, NonZeroU64::new(expected_rx));
+
+        let forwarded_lens = install_fake_driver(&cla).await;
+        let peer_b = callsign_to_cla_address("STATB");
+        let bundle_id = Id {
+            source: "dtn://stata/".parse()?,
+            timestamp: CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        let mut expected_forwarded = Vec::new();
+
+        if let Some(mid_len) = extra_allowed_tx_len {
+            let mid_size = usize::try_from(mid_len)?;
+            let mut mid_stream = Bytes::from(vec![0x55; mid_size]);
+            let res = cla
+                .forward(None, &peer_b, &bundle_id, mid_len, &mut mid_stream)
+                .await?;
+            assert!(matches!(res, ForwardBundleResult::Accepted));
+            expected_forwarded.push(mid_size);
+        }
+
+        // Exact outbound limit (effective_max_tx_mru) passes forward().
+        let exact_size = usize::try_from(expected_tx)?;
+        let mut exact_stream = Bytes::from(vec![0xAA; exact_size]);
+        let exact_res = cla
+            .forward(None, &peer_b, &bundle_id, expected_tx, &mut exact_stream)
+            .await?;
+        assert!(matches!(exact_res, ForwardBundleResult::Accepted));
+        expected_forwarded.push(exact_size);
+
+        // One byte above the outbound limit is rejected before buffering.
+        let over_len = expected_tx + 1;
+        let mut empty_stream = Bytes::new();
+        let over_res = cla
+            .forward(None, &peer_b, &bundle_id, over_len, &mut empty_stream)
+            .await;
+        let over_err = match over_res {
+            Err(err) => err,
+            Ok(_) => {
+                return Err(format!(
+                    "expected PayloadTooLarge(size={over_len}, max={expected_tx}), got Ok"
+                )
+                .into());
+            }
+        };
+        assert!(
+            matches!(
+                over_err,
+                hardy_bpa::cla::Error::PayloadTooLarge { size, max }
+                    if size == over_len && max == expected_tx
+            ),
+            "expected PayloadTooLarge(size={over_len}, max={expected_tx}), got {over_err:?}"
+        );
+
+        let observed = forwarded_lens
+            .lock()
+            .map_err(|_| "forwarded_lens mutex poisoned")?
+            .clone();
+        assert_eq!(observed, expected_forwarded);
+
+        cla.on_unregister().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cla_init_and_forward_directional_mru_limits()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Symmetric default (local_mru = 2048, max_tx_mru = None).
+        assert_directional_mru_limits(CsclConfig::default(), 2048, 2048, None).await?;
+
+        // Symmetric explicit equal (local_mru = 1500, max_tx_mru = Some(1500)).
+        assert_directional_mru_limits(
+            CsclConfig {
+                local_mru: 1500,
+                max_tx_mru: Some(1500),
+                ..CsclConfig::default()
+            },
+            1500,
+            1500,
+            None,
+        )
+        .await?;
+
+        // Asymmetric max_tx_mru > local_mru: cla_init declares receive MRU (1024), while
+        // forward() enforces outbound max_tx_mru (4096), accepting payloads > local_mru.
+        assert_directional_mru_limits(
+            CsclConfig {
+                local_mru: 1024,
+                max_tx_mru: Some(4096),
+                ..CsclConfig::default()
+            },
+            1024,
+            4096,
+            Some(1025),
+        )
+        .await?;
+
+        // Asymmetric max_tx_mru < local_mru: cla_init declares receive MRU (4096), while
+        // forward() enforces tighter outbound max_tx_mru (1024), rejecting 1025 (< local_mru).
+        assert_directional_mru_limits(
+            CsclConfig {
+                local_mru: 4096,
+                max_tx_mru: Some(1024),
+                ..CsclConfig::default()
+            },
+            4096,
+            1024,
+            None,
+        )
+        .await?;
+
+        // Zero fallback edge cases: both 0 -> DEFAULT_CSCL_MRU, max_tx_mru=Some(0) -> local_mru,
+        // local_mru=0 with explicit max_tx_mru -> rx DEFAULT_CSCL_MRU and tx max_tx_mru.
+        let default_mru = u64::from(crate::cscl::DEFAULT_CSCL_MRU);
+        assert_directional_mru_limits(
+            CsclConfig {
+                local_mru: 0,
+                max_tx_mru: Some(0),
+                ..CsclConfig::default()
+            },
+            default_mru,
+            default_mru,
+            None,
+        )
+        .await?;
+        assert_directional_mru_limits(
+            CsclConfig {
+                local_mru: 3000,
+                max_tx_mru: Some(0),
+                ..CsclConfig::default()
+            },
+            3000,
+            3000,
+            None,
+        )
+        .await?;
+        assert_directional_mru_limits(
+            CsclConfig {
+                local_mru: 0,
+                max_tx_mru: Some(512),
+                ..CsclConfig::default()
+            },
+            default_mru,
+            512,
+            None,
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_clamp_driver_receive_mru_preserves_outbound_tx_limit() {
+        let base_cfg = |local_mru: u16, max_tx_mru: Option<u16>| Config {
+            cscl: CsclConfig {
+                local_mru,
+                max_tx_mru,
+                ..CsclConfig::default()
+            },
+            ..Config::default()
+        };
+
+        // No BPA cap -> both RX and TX unchanged.
+        let cfg = base_cfg(2048, None);
+        let clamped = clamp_driver_receive_mru(&cfg, None);
+        assert_eq!(clamped.cscl.effective_local_mru(), 2048);
+        assert_eq!(clamped.cscl.effective_max_tx_mru(), 2048);
+
+        // BPA cap larger than local_mru (including > u16::MAX) -> unchanged.
+        for cap in [2048, 4096, u64::MAX] {
+            let clamped = clamp_driver_receive_mru(&cfg, NonZeroU64::new(cap));
+            assert_eq!(clamped.cscl.effective_local_mru(), 2048);
+            assert_eq!(clamped.cscl.effective_max_tx_mru(), 2048);
+        }
+
+        // Tighter BPA cap on symmetric default (max_tx_mru = None): clamps RX only, keeps TX 2048.
+        let clamped = clamp_driver_receive_mru(&cfg, NonZeroU64::new(1024));
+        assert_eq!(clamped.cscl.effective_local_mru(), 1024);
+        assert_eq!(clamped.cscl.effective_max_tx_mru(), 2048);
+
+        // Tighter BPA cap on asymmetric max_tx_mru > local_mru: clamps RX to 512, keeps TX 4096.
+        let asym_gt = base_cfg(1024, Some(4096));
+        let clamped = clamp_driver_receive_mru(&asym_gt, NonZeroU64::new(512));
+        assert_eq!(clamped.cscl.effective_local_mru(), 512);
+        assert_eq!(clamped.cscl.effective_max_tx_mru(), 4096);
+
+        // BPA cap between max_tx_mru and local_mru (asymmetric max_tx_mru < local_mru):
+        // clamps RX from 4096 to 2048, keeps TX 1024.
+        let asym_lt = base_cfg(4096, Some(1024));
+        let clamped = clamp_driver_receive_mru(&asym_lt, NonZeroU64::new(2048));
+        assert_eq!(clamped.cscl.effective_local_mru(), 2048);
+        assert_eq!(clamped.cscl.effective_max_tx_mru(), 1024);
+
+        // BPA cap smaller than both max_tx_mru and local_mru: clamps RX to 512, keeps TX 1024.
+        let clamped = clamp_driver_receive_mru(&asym_lt, NonZeroU64::new(512));
+        assert_eq!(clamped.cscl.effective_local_mru(), 512);
+        assert_eq!(clamped.cscl.effective_max_tx_mru(), 1024);
+
+        // Zero fallback config clamped to 512 keeps TX at DEFAULT_CSCL_MRU (2048).
+        let zero_cfg = base_cfg(0, Some(0));
+        let clamped = clamp_driver_receive_mru(&zero_cfg, NonZeroU64::new(512));
+        assert_eq!(clamped.cscl.effective_local_mru(), 512);
+        assert_eq!(
+            clamped.cscl.effective_max_tx_mru(),
+            crate::cscl::DEFAULT_CSCL_MRU
+        );
+
+        // Minimum NonZeroU64 (1 byte) clamps RX to 1 without triggering zero fallback.
+        let clamped = clamp_driver_receive_mru(&cfg, Some(NonZeroU64::MIN));
+        assert_eq!(clamped.cscl.effective_local_mru(), 1);
+        assert_eq!(clamped.cscl.effective_max_tx_mru(), 2048);
     }
 }
