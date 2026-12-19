@@ -1,7 +1,12 @@
 # ADR 0002: Session State Timeouts, Frame Bounds, and Callsign Validation
 
-- **Status**: Accepted
+- **Status**: Accepted (Partially Superseded by [ADR 0003](0003-cscl-v02-framing-and-link-control.md))
 - **Date**: 2026-11-14
+
+> [!IMPORTANT]
+> **Partially Superseded by [ADR 0003](0003-cscl-v02-framing-and-link-control.md)**:
+> - **Superseded Timeouts & Frame Cap**: CSCL v02 (`draft-f4jxq-dtn-cscl-02`) COBS + CRC-16/CCITT-FALSE framing and HF-safe link-control timings ([ADR 0003](0003-cscl-v02-framing-and-link-control.md), reconciled in P1-09 & P3-04) are the new standard for Mercury ARQ and future ARQ CLAs, superseding ADR 0002's `30s` `connect_timeout`, `5s` `DISCONNECT_TIMEOUT` / `MercuryCla::disconnect` timeout, and `16 MiB` `MAX_MERCURY_FRAME` cap. Current defaults are `connect_timeout = 60s`, `grace_period = 60s`, `disconnect_timeout = 90s` (aligned with Mercury's 45s deferred `DISCONNECT` drain), and `MAX_MERCURY_FRAME = u16::MAX` (65535-byte CSCL MRU ceiling; default `local_mru = 2048`, receive MRU clamped to BPA `max_bundle_size`, effective TX limit `M_eff = min(max_tx_mru, peer_mru)`).
+> - **Retained Invariants**: Deadlock-free FSM with `entered_at` timeout sweeps and explicit `"WRONG"` / TCP-drop reset paths, pre-buffering outbound size checks (`PayloadTooLarge`), destination callsign matching (`NoNeighbour`), callsign normalization and validation (`normalize_callsign`, `is_valid_callsign`), `MAX_PEERS = 256`, and opt-in `--require-callsign` / `--allow-unidentified-rf` remain in force.
 
 ## Context
 

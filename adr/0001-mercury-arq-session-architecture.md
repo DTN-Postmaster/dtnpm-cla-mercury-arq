@@ -1,7 +1,12 @@
 # ADR 0001: Mercury Connected ARQ Dual-Socket Session Architecture
 
-- **Status**: Accepted
+- **Status**: Accepted (Partially Superseded by [ADR 0003](0003-cscl-v02-framing-and-link-control.md))
 - **Date**: 2026-11-14
+
+> [!IMPORTANT]
+> **Partially Superseded by [ADR 0003](0003-cscl-v02-framing-and-link-control.md)**:
+> - **Superseded Framing & Frame Cap**: CSCL v02 (`draft-f4jxq-dtn-cscl-02`) COBS + CRC-16/CCITT-FALSE framing is now the standard data-channel protocol for Mercury ARQ and future ARQ CLAs, superseding ADR 0001's 4-byte big-endian `u32` length-prefixed framing and `MAX_MERCURY_FRAME = 16 MiB` cap (now bounded by the CSCL `u16::MAX` / 65535-byte MRU ceiling, default `local_mru = 2048`).
+> - **Retained Invariants**: Dual-socket CRLF ASCII control / binary data architecture, dedicated background `Driver` actor with bounded `mpsc` commands and `MAX_CTL_BUF = 4096`, `Cla` + `ContactExecutionEndpoint` integration, clean socket teardown with peer removal and reconnect, and pure-Rust supply chain (`yaml_serde`, `--token-file` / UDS auth) remain in force.
 
 ## Context
 
