@@ -1325,3 +1325,104 @@ async fn test_initial_paused_and_immediate_resume_connects() {
     cla.pause().await.expect("pause succeeds");
     cla.on_unregister().await;
 }
+
+#[tokio::test]
+async fn test_paused_inbound_connected_aborts_on_control_socket_only()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let data_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let ctl_addr = ctl_listener.local_addr()?;
+    let data_addr = data_listener.local_addr()?;
+
+    let config = Config {
+        my_callsign: "STATA".into(),
+        require_callsign: false,
+        control_addr: ctl_addr,
+        data_addr,
+        bandwidth: 2300,
+        connect_timeout: Some(Duration::from_secs(5)),
+        grace_period: Some(Duration::from_secs(5)),
+        disconnect_timeout: Some(Duration::from_secs(5)),
+        idle_timeout: None,
+        peers: Vec::new(),
+        cscl: CsclConfig {
+            keepalive_idle: None,
+            ..CsclConfig::default()
+        },
+        monitor_beacons: false,
+    };
+
+    let cla = MercuryCla::new(config);
+    let sink = MockSink::new();
+    cla.on_register(Box::new(sink), &[], None).await;
+
+    let (ctl_accept, data_accept) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(ctl_listener.accept(), data_listener.accept())
+    })
+    .await?;
+    let (mut ctl_sock, _) = ctl_accept?;
+    let (mut data_sock, _) = data_accept?;
+
+    async fn read_ctl_until(
+        ctl_sock: &mut tokio::net::TcpStream,
+        expected: &[u8],
+    ) -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 256];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !buf.windows(expected.len()).any(|w| w == expected) {
+                let n = ctl_sock.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "control socket closed before receiving {:?}",
+                            String::from_utf8_lossy(expected)
+                        ),
+                    ));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Ok(buf)
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for {:?}",
+                    String::from_utf8_lossy(expected)
+                ),
+            )
+        })?
+    }
+
+    // Drain initial TNC setup (`MYCALL ...\rBW...\rLISTEN ON\r`).
+    let _ = read_ctl_until(&mut ctl_sock, b"LISTEN ON\r").await?;
+
+    // Pause CLA and observe the first `ABORT\rDISCONNECT\rLISTEN OFF\r` on control socket.
+    cla.pause().await?;
+    let pause_bytes = read_ctl_until(&mut ctl_sock, b"ABORT\rDISCONNECT\rLISTEN OFF\r").await?;
+    assert_eq!(pause_bytes.as_slice(), b"ABORT\rDISCONNECT\rLISTEN OFF\r");
+
+    // Inject an unsolicited inbound CONNECTED while paused (simulating RF race before LISTEN OFF).
+    ctl_sock.write_all(b"CONNECTED STATB STATA 2300\r").await?;
+    ctl_sock.flush().await?;
+
+    // Control socket MUST receive `ABORT\rDISCONNECT\rLISTEN OFF\r`.
+    let abort_bytes = read_ctl_until(&mut ctl_sock, b"ABORT\rDISCONNECT\rLISTEN OFF\r").await?;
+    assert_eq!(abort_bytes.as_slice(), b"ABORT\rDISCONNECT\rLISTEN OFF\r");
+
+    // CSCL binary data socket MUST receive zero bytes (no ASCII leak, no FRAME_HELLO).
+    let mut data_tmp = [0u8; 64];
+    let data_read =
+        tokio::time::timeout(Duration::from_millis(150), data_sock.read(&mut data_tmp)).await;
+    assert!(
+        data_read.is_err(),
+        "expected zero bytes on CSCL data socket while paused, got {data_read:?}"
+    );
+    assert!(!cla.is_connected().await);
+
+    cla.on_unregister().await;
+    Ok(())
+}

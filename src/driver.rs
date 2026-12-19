@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -37,6 +37,10 @@ const BACKPRESSURE_HIGH_WATER: usize = 12;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Mercury TNC ASCII control command sent to immediately abort an active call
+/// and disable inbound ARQ listening while paused/disabled.
+const PAUSED_ABORT_CTL_CMD: &[u8] = b"ABORT\rDISCONNECT\rLISTEN OFF\r";
 
 /// Converts a callsign into a canonical normalized Mercury [`ClaAddress`].
 #[must_use]
@@ -402,10 +406,18 @@ impl Driver {
         self.fail_queued_unsent_transfers(cscl).await;
     }
 
-    async fn begin_graceful_disconnect(
+    async fn write_and_flush_ctl<W: AsyncWrite + Unpin>(
+        ctl_writer: &mut W,
+        cmd: &[u8],
+    ) -> std::io::Result<()> {
+        ctl_writer.write_all(cmd).await?;
+        ctl_writer.flush().await
+    }
+
+    async fn begin_graceful_disconnect<W: AsyncWrite + Unpin>(
         &self,
         session: &mut SessionState,
-        ctl_writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        ctl_writer: &mut W,
     ) -> std::io::Result<()> {
         self.remove_active_session_peer(session).await;
         let prev = std::mem::replace(session, SessionState::Disconnected);
@@ -742,13 +754,19 @@ impl Driver {
                             break 'session_loop;
                         };
                         trace!("Mercury CTL << {line}");
-                        self.handle_ctl_line(
-                            &line,
-                            &mut session,
-                            &ctl_frame_tx,
-                            &mut pending_connect_reply,
-                            &mut pending_disconnect_reply,
-                        ).await;
+                        if !self
+                            .handle_ctl_line(
+                                &line,
+                                &mut session,
+                                &mut ctl_writer,
+                                &ctl_frame_tx,
+                                &mut pending_connect_reply,
+                                &mut pending_disconnect_reply,
+                            )
+                            .await
+                        {
+                            break 'session_loop;
+                        }
                     }
 
                     ev = data_rx_rx.recv() => {
@@ -1324,11 +1342,11 @@ impl Driver {
         true
     }
 
-    async fn handle_driver_command(
+    async fn handle_driver_command<W: AsyncWrite + Unpin>(
         &mut self,
         cmd: DriverCommand,
         session: &mut SessionState,
-        ctl_writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        ctl_writer: &mut W,
         data_frame_tx: &mpsc::Sender<Bytes>,
         pending_connect_reply: &mut Option<oneshot::Sender<Result<()>>>,
         pending_disconnect_reply: &mut Option<oneshot::Sender<Result<()>>>,
@@ -1417,10 +1435,14 @@ impl Driver {
                 self.paused = true;
                 self.fail_pending_transfers(session).await;
                 self.remove_active_session_peer(session).await;
-                let _ = ctl_writer
-                    .write_all(b"ABORT\rDISCONNECT\rLISTEN OFF\r")
-                    .await;
-                let _ = ctl_writer.flush().await;
+                let ctl_ok = match Self::write_and_flush_ctl(ctl_writer, PAUSED_ABORT_CTL_CMD).await
+                {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warn!("failed to send pause abort to Mercury control socket: {err}");
+                        false
+                    }
+                };
                 *session = SessionState::Disconnected;
                 if let Some(pending) = pending_connect_reply.take() {
                     let _ = pending.send(Err(Error::ConnectionFailed));
@@ -1434,6 +1456,9 @@ impl Driver {
                     s.ptt_tx = false;
                 });
                 let _ = reply.send(Ok(()));
+                if !ctl_ok {
+                    return false;
+                }
             }
 
             DriverCommand::Resume { reply } => {
@@ -1725,30 +1750,35 @@ impl Driver {
         }
     }
 
-    async fn handle_ctl_line(
+    async fn handle_ctl_line<W: AsyncWrite + Unpin>(
         &mut self,
         line: &str,
         session: &mut SessionState,
+        ctl_writer: &mut W,
         ctl_frame_tx: &mpsc::Sender<Bytes>,
         pending_connect_reply: &mut Option<oneshot::Sender<Result<()>>>,
         pending_disconnect_reply: &mut Option<oneshot::Sender<Result<()>>>,
-    ) {
+    ) -> bool {
         if line.starts_with("CONNECTED") {
             if self.paused {
                 warn!("rejecting inbound CONNECTED while Mercury CLA is paused/disabled: {line}");
-                let _ = ctl_frame_tx.try_send(Bytes::from_static(b"ABORT\rDISCONNECT\r"));
-                return;
+                if let Err(err) = Self::write_and_flush_ctl(ctl_writer, PAUSED_ABORT_CTL_CMD).await
+                {
+                    warn!("failed to send paused inbound abort to Mercury control socket: {err}");
+                    return false;
+                }
+                return true;
             }
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() < 3 {
                 warn!("ignoring malformed CONNECTED control frame: {line}");
-                return;
+                return true;
             }
             let src = normalize_callsign(parts[1]);
             let dst = normalize_callsign(parts[2]);
             if !is_valid_callsign(&src) || !is_valid_callsign(&dst) {
                 warn!("ignoring CONNECTED control frame with invalid callsign: {line}");
-                return;
+                return true;
             }
 
             let peer = if src == normalize_callsign(&self.config.my_callsign) {
@@ -1759,7 +1789,7 @@ impl Driver {
 
             let Some(peer_node) = self.cache_peer(&peer, None) else {
                 warn!("ignoring CONNECTED frame for {peer}: callsign rejected or peer table full");
-                return;
+                return true;
             };
 
             self.last_logged_snr = None;
@@ -1830,7 +1860,7 @@ impl Driver {
                 debug!(
                     "Mercury TNC returned WRONG while Disconnected (likely unsupported MONITOR ON on <1.9.23); ignoring"
                 );
-                return;
+                return true;
             }
             warn!("Mercury TNC returned WRONG while in state {:?}", *session);
             self.fail_pending_transfers(session).await;
@@ -1895,6 +1925,7 @@ impl Driver {
             self.emit_event(tag, msg);
             let _ = self.heard_tx.send(ev);
         }
+        true
     }
 }
 
@@ -2075,6 +2106,7 @@ mod tests {
     #[tokio::test]
     async fn test_wrong_frame_resets_connecting_and_disconnecting_to_disconnected() {
         let mut driver = make_test_driver();
+        let mut ctl_writer = Vec::new();
         let (ctl_frame_tx, _ctl_frame_rx) = mpsc::channel(8);
 
         let (conn_tx, conn_rx) = oneshot::channel();
@@ -2085,15 +2117,18 @@ mod tests {
             entered_at: Instant::now(),
         };
 
-        driver
-            .handle_ctl_line(
-                "WRONG",
-                &mut session,
-                &ctl_frame_tx,
-                &mut pending_connect,
-                &mut pending_disconnect,
-            )
-            .await;
+        assert!(
+            driver
+                .handle_ctl_line(
+                    "WRONG",
+                    &mut session,
+                    &mut ctl_writer,
+                    &ctl_frame_tx,
+                    &mut pending_connect,
+                    &mut pending_disconnect,
+                )
+                .await
+        );
 
         assert_eq!(session, SessionState::Disconnected);
         assert!(matches!(conn_rx.await.unwrap(), Err(Error::Control(_))));
@@ -2107,22 +2142,27 @@ mod tests {
             entered_at: Instant::now(),
             cscl: None,
         };
-        driver
-            .handle_ctl_line(
-                "WRONG",
-                &mut session,
-                &ctl_frame_tx,
-                &mut pending_connect,
-                &mut pending_disconnect,
-            )
-            .await;
+        assert!(
+            driver
+                .handle_ctl_line(
+                    "WRONG",
+                    &mut session,
+                    &mut ctl_writer,
+                    &ctl_frame_tx,
+                    &mut pending_connect,
+                    &mut pending_disconnect,
+                )
+                .await
+        );
         assert_eq!(session, SessionState::Disconnected);
         assert!(matches!(disc_rx.await.unwrap(), Err(Error::Control(_))));
+        assert!(ctl_writer.is_empty());
     }
 
     #[tokio::test]
     async fn test_connected_validates_callsigns_and_caps_peers_at_256() {
         let mut driver = make_test_driver();
+        let mut ctl_writer = Vec::new();
         let (ctl_frame_tx, _ctl_frame_rx) = mpsc::channel(512);
         let mut session = SessionState::Disconnected;
         let mut pending_conn = None;
@@ -2137,15 +2177,18 @@ mod tests {
             "CONNECTED F4JXQ BAD-99",
             "CONNECTED INVALID! F4JXQ",
         ] {
-            driver
-                .handle_ctl_line(
-                    bad_line,
-                    &mut session,
-                    &ctl_frame_tx,
-                    &mut pending_conn,
-                    &mut pending_disc,
-                )
-                .await;
+            assert!(
+                driver
+                    .handle_ctl_line(
+                        bad_line,
+                        &mut session,
+                        &mut ctl_writer,
+                        &ctl_frame_tx,
+                        &mut pending_conn,
+                        &mut pending_disc,
+                    )
+                    .await
+            );
             assert_eq!(session, SessionState::Disconnected);
             assert!(driver.peers.is_empty());
         }
@@ -2154,18 +2197,22 @@ mod tests {
         for i in 0..300usize {
             let call = format!("ST{:04X}", i);
             let line = format!("CONNECTED F4JXQ {call}");
-            driver
-                .handle_ctl_line(
-                    &line,
-                    &mut session,
-                    &ctl_frame_tx,
-                    &mut pending_conn,
-                    &mut pending_disc,
-                )
-                .await;
+            assert!(
+                driver
+                    .handle_ctl_line(
+                        &line,
+                        &mut session,
+                        &mut ctl_writer,
+                        &ctl_frame_tx,
+                        &mut pending_conn,
+                        &mut pending_disc,
+                    )
+                    .await
+            );
         }
         assert_eq!(driver.peers.len(), MAX_PEERS);
         assert_eq!(MAX_PEERS, 256);
+        assert!(ctl_writer.is_empty());
     }
 
     #[test]
@@ -2290,20 +2337,24 @@ mod tests {
         let mut driver = make_test_driver();
         let mut heard_rx = driver.heard_tx.subscribe();
         let mut event_rx = driver.event_tx.subscribe();
+        let mut ctl_writer = Vec::new();
         let (ctl_frame_tx, _ctl_frame_rx) = mpsc::channel(8);
         let mut pending_connect = None;
         let mut pending_disconnect = None;
         let mut session = SessionState::Disconnected;
 
-        driver
-            .handle_ctl_line(
-                "MONITOR DATAC16 STATION LAYOUT=2 CALL=K6ORJ FREQ=7102500 GRID=CM87 SNR=5.0",
-                &mut session,
-                &ctl_frame_tx,
-                &mut pending_connect,
-                &mut pending_disconnect,
-            )
-            .await;
+        assert!(
+            driver
+                .handle_ctl_line(
+                    "MONITOR DATAC16 STATION LAYOUT=2 CALL=K6ORJ FREQ=7102500 GRID=CM87 SNR=5.0",
+                    &mut session,
+                    &mut ctl_writer,
+                    &ctl_frame_tx,
+                    &mut pending_connect,
+                    &mut pending_disconnect,
+                )
+                .await
+        );
 
         let heard_ev = heard_rx.try_recv().expect("expected heard event");
         assert_eq!(heard_ev.callsign, "K6ORJ");
@@ -2312,41 +2363,173 @@ mod tests {
 
         // When monitor_beacons is false, MONITOR lines are ignored.
         driver.config.monitor_beacons = false;
-        driver
-            .handle_ctl_line(
-                "MONITOR DATAC16 CALL FROM=VA3NB SNR=10.0",
-                &mut session,
-                &ctl_frame_tx,
-                &mut pending_connect,
-                &mut pending_disconnect,
-            )
-            .await;
+        assert!(
+            driver
+                .handle_ctl_line(
+                    "MONITOR DATAC16 CALL FROM=VA3NB SNR=10.0",
+                    &mut session,
+                    &mut ctl_writer,
+                    &ctl_frame_tx,
+                    &mut pending_connect,
+                    &mut pending_disconnect,
+                )
+                .await
+        );
         assert!(heard_rx.try_recv().is_err());
+        assert!(ctl_writer.is_empty());
     }
 
     #[tokio::test]
     async fn test_paused_driver_rejects_inbound_connected() {
         let mut driver = make_test_driver();
         driver.paused = true;
+        let mut ctl_writer = Vec::new();
         let (ctl_frame_tx, mut ctl_frame_rx) = mpsc::channel(8);
         let mut pending_connect = None;
         let mut pending_disconnect = None;
         let mut session = SessionState::Disconnected;
 
-        driver
+        let keep_running = driver
             .handle_ctl_line(
                 "CONNECTED F4JXQ STATB 2400",
                 &mut session,
+                &mut ctl_writer,
                 &ctl_frame_tx,
                 &mut pending_connect,
                 &mut pending_disconnect,
             )
             .await;
 
+        assert!(keep_running);
         assert!(matches!(session, SessionState::Disconnected));
-        let sent = ctl_frame_rx
-            .try_recv()
-            .expect("expected ABORT\\rDISCONNECT\\r");
-        assert_eq!(sent.as_ref(), b"ABORT\rDISCONNECT\r");
+        assert!(driver.peers.is_empty());
+        assert!(
+            ctl_frame_rx.try_recv().is_err(),
+            "CSCL data socket channel must not receive ASCII control commands"
+        );
+        assert_eq!(ctl_writer.as_slice(), b"ABORT\rDISCONNECT\rLISTEN OFF\r");
+    }
+
+    struct FailingCtlWriter {
+        fail_on_flush_only: bool,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for FailingCtlWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.fail_on_flush_only {
+                self.written.extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            } else {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "control socket write failed",
+                )))
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "control socket flush failed",
+            )))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_paused_driver_inbound_connected_ctl_write_error_breaks_session_loop() {
+        for fail_on_flush_only in [false, true] {
+            let mut driver = make_test_driver();
+            driver.paused = true;
+            let mut ctl_writer = FailingCtlWriter {
+                fail_on_flush_only,
+                written: Vec::new(),
+            };
+            let (ctl_frame_tx, mut ctl_frame_rx) = mpsc::channel(8);
+            let mut pending_connect = None;
+            let mut pending_disconnect = None;
+            let mut session = SessionState::Disconnected;
+
+            let keep_running = driver
+                .handle_ctl_line(
+                    "CONNECTED F4JXQ STATB 2400",
+                    &mut session,
+                    &mut ctl_writer,
+                    &ctl_frame_tx,
+                    &mut pending_connect,
+                    &mut pending_disconnect,
+                )
+                .await;
+
+            assert!(!keep_running);
+            assert!(matches!(session, SessionState::Disconnected));
+            assert!(driver.peers.is_empty());
+            assert!(
+                ctl_frame_rx.try_recv().is_err(),
+                "CSCL data socket channel must remain untouched on control write error"
+            );
+            if fail_on_flush_only {
+                assert_eq!(
+                    ctl_writer.written.as_slice(),
+                    b"ABORT\rDISCONNECT\rLISTEN OFF\r"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pause_command_ctl_write_error_breaks_session_loop() {
+        for fail_on_flush_only in [false, true] {
+            let mut driver = make_test_driver();
+            let mut ctl_writer = FailingCtlWriter {
+                fail_on_flush_only,
+                written: Vec::new(),
+            };
+            let (data_frame_tx, mut data_frame_rx) = mpsc::channel(8);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let mut pending_connect = None;
+            let mut pending_disconnect = None;
+            let mut session = SessionState::Connecting {
+                peer_callsign: "STATB".into(),
+                entered_at: Instant::now(),
+            };
+
+            let keep_running = driver
+                .handle_driver_command(
+                    DriverCommand::Pause { reply: reply_tx },
+                    &mut session,
+                    &mut ctl_writer,
+                    &data_frame_tx,
+                    &mut pending_connect,
+                    &mut pending_disconnect,
+                )
+                .await;
+
+            assert!(!keep_running);
+            assert!(driver.paused);
+            assert!(matches!(session, SessionState::Disconnected));
+            assert!(matches!(reply_rx.await, Ok(Ok(()))));
+            assert!(data_frame_rx.try_recv().is_err());
+            if fail_on_flush_only {
+                assert_eq!(
+                    ctl_writer.written.as_slice(),
+                    b"ABORT\rDISCONNECT\rLISTEN OFF\r"
+                );
+            }
+        }
     }
 }
