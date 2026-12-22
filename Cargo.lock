@@ -762,6 +762,7 @@ dependencies = [
  "bytes",
  "clap",
  "dtnpm-core",
+ "dtnpm-cscl",
  "hardy-async",
  "hardy-bpa",
  "hardy-bpv7",
@@ -823,6 +824,19 @@ dependencies = [
  "tracing-subscriber",
  "yaml_serde",
  "zeroize",
+]
+
+[[package]]
+name = "dtnpm-cscl"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dtnpm-core",
+ "hardy-bpv7",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

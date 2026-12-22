@@ -30,7 +30,7 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-serde = ["dep:serde", "hardy-bpa/serde", "hardy-bpv7/serde"]
+serde = ["dep:serde", "hardy-bpa/serde", "hardy-bpv7/serde", "dtnpm-cscl/serde"]
 cli = ["serde", "dep:clap", "dep:yaml_serde", "dep:toml", "dep:tracing-subscriber", "dep:anyhow", "dtnpm-core/transport-grpc"]
 
 [dependencies]
@@ -38,6 +38,7 @@ hardy-async = { version = "0.2", path = "../../hardy/async" }
 hardy-bpa = { version = "0.2", path = "../../hardy/bpa", default-features = false, features = ["tokio"] }
 hardy-bpv7 = { version = "0.6", path = "../../hardy/bpv7" }
 dtnpm-core = { version = "0.2", path = "../dtnpm-core", default-features = false }
+dtnpm-cscl = { version = "0.1", path = "../dtnpm-cscl" }
 tokio = { version = "1", features = ["macros", "net", "sync", "time", "rt", "io-util", "signal"] }
 tracing = { version = "0.1", default-features = false }
 thiserror = "2"
