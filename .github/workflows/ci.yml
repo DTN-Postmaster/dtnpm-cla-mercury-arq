@@ -60,9 +60,11 @@ jobs:
       - name: Formatting check
         working-directory: dtn-postmaster/dtnpm-cla-mercury-arq
         run: cargo fmt --all -- --check
-      - name: Strict Clippy check (production targets)
+      - name: Strict Clippy check (production & test targets)
         working-directory: dtn-postmaster/dtnpm-cla-mercury-arq
-        run: cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::panic
+        run: |
+          cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+          cargo clippy --workspace --tests -- -D warnings
       - name: Run cargo test
         working-directory: dtn-postmaster/dtnpm-cla-mercury-arq
         run: cargo test --all-features
