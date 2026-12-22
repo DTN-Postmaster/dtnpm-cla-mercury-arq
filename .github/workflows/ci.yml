@@ -28,6 +28,11 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+      - name: Checkout dtnpm-cscl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cscl
+          path: dtn-postmaster/dtnpm-cscl
       - name: Checkout dtnpm-cla-mercury-arq
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,6 +93,11 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+      - name: Checkout dtnpm-cscl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cscl
+          path: dtn-postmaster/dtnpm-cscl
       - name: Checkout dtnpm-cla-mercury-arq
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -150,6 +160,11 @@ jobs:
         with:
           repository: dtn-postmaster/dtnpm-core
           path: dtn-postmaster/dtnpm-core
+      - name: Checkout dtnpm-cscl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dtn-postmaster/dtnpm-cscl
+          path: dtn-postmaster/dtnpm-cscl
       - name: Checkout dtnpm-cla-mercury-arq
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
