@@ -25,9 +25,9 @@ if [ "$RUN_RUST_CHECKS" = true ]; then
     echo "=== [1/7] Formatting check (cargo fmt) ==="
     cargo fmt --all -- --check
 
-    echo "=== [2/7] Clippy lints (production strict + test warnings) ==="
-    cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::panic
-    cargo clippy --workspace --tests -- -W clippy::all
+    echo "=== [2/7] Clippy lints (production strict + test strict) ==="
+    cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+    cargo clippy --workspace --tests -- -D warnings
 else
     echo "=== [1/7] & [2/7] Skipping Rust fmt & clippy (no staged Rust/config files) ==="
 fi
