@@ -1,12 +1,13 @@
 //! Mercury TNC ARQ driver managing TCP control and CSCL-framed data sockets.
 
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use dtnpm_core::bounded::BoundedVecDeque;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -187,7 +188,7 @@ struct CsclSession {
     hello_sent_at: Option<Instant>,
     tx_seq: u8,
     in_flight: Option<InFlightBundle>,
-    tx_queue: VecDeque<QueuedBundle>,
+    tx_queue: BoundedVecDeque<QueuedBundle>,
     last_acked_rx_seq: Option<u8>,
     backpressure_until: Option<Instant>,
     last_rx_activity: Instant,
@@ -205,7 +206,7 @@ impl CsclSession {
             hello_sent_at: None,
             tx_seq: (seed as u8) & 0x7F,
             in_flight: None,
-            tx_queue: VecDeque::new(),
+            tx_queue: BoundedVecDeque::new(MAX_TX_QUEUE),
             last_acked_rx_seq: None,
             backpressure_until: None,
             last_rx_activity: Instant::now(),
@@ -572,7 +573,7 @@ impl Driver {
         if cscl.is_backpressured(now) {
             return true;
         }
-        while let Some(front) = cscl.tx_queue.front() {
+        while let Some(front) = cscl.tx_queue.iter().next() {
             if front.ack_req {
                 if cscl.in_flight.is_some() {
                     break;
@@ -590,7 +591,10 @@ impl Driver {
                 let wire_len = wire.len();
                 let payload_len = item.payload.len();
                 if data_frame_tx.send(wire).await.is_err() {
-                    cscl.tx_queue.push_front(item);
+                    let _ = self
+                        .sink
+                        .transfer_outcome(&item.bundle_id, TransferOutcome::Failed)
+                        .await;
                     return false;
                 }
                 self.emit_event(
@@ -1309,6 +1313,22 @@ impl Driver {
                     ),
                 );
 
+                if cscl.pending_dispatches >= MAX_INBOUND_DISPATCHES {
+                    warn!(
+                        peer = %peer_callsign,
+                        pending = cscl.pending_dispatches,
+                        max = MAX_INBOUND_DISPATCHES,
+                        "inbound CSCL dispatch limit reached; dropping frame and emitting FRAME_BACKPRESSURE"
+                    );
+                    let bp = encode_frame(&CsclFrame::Backpressure {
+                        pause_ms: self.config.cscl.backpressure_pause_ms,
+                    });
+                    if ctl_frame_tx.send(bp).await.is_err() {
+                        return false;
+                    }
+                    return true;
+                }
+
                 if cscl.pending_dispatches >= BACKPRESSURE_HIGH_WATER {
                     let bp = encode_frame(&CsclFrame::Backpressure {
                         pause_ms: self.config.cscl.backpressure_pause_ms,
@@ -1583,18 +1603,21 @@ impl Driver {
                     return true;
                 }
 
-                if cscl.tx_queue.len() >= MAX_TX_QUEUE {
+                if cscl.tx_queue.len() >= cscl.tx_queue.capacity() {
                     let _ = reply.send(Err(Error::Busy));
                     return true;
                 }
 
                 *last_activity = Instant::now();
                 let ack_req = self.config.cscl.ack_enabled;
-                cscl.tx_queue.push_back(QueuedBundle {
+                if !cscl.tx_queue.push_back_or_drop(QueuedBundle {
                     bundle_id,
                     payload: data,
                     ack_req,
-                });
+                }) {
+                    let _ = reply.send(Err(Error::Busy));
+                    return true;
+                }
 
                 let verdict = if ack_req {
                     ForwardBundleResult::Accepted
@@ -2897,5 +2920,116 @@ mod tests {
         assert_eq!(disconnected, SessionState::Disconnected);
         assert!(ctl_frame_rx.try_recv().is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inbound_dispatch_hard_cap_and_bounded_tx_queue() {
+        let mut driver = make_test_driver();
+        let (ctl_frame_tx, mut ctl_frame_rx) = mpsc::channel(32);
+        let (data_frame_tx, _data_frame_rx) = mpsc::channel(32);
+        let (dispatch_done_tx, _dispatch_done_rx) = mpsc::channel(32);
+
+        let mut cscl = Box::new(CsclSession::new());
+        cscl.pending_dispatches = MAX_INBOUND_DISPATCHES;
+        let mut session = SessionState::Connected {
+            peer_callsign: "STATB".into(),
+            peer_node_id: NodeId::Dtn(hardy_bpv7::eid::DtnNodeId {
+                node_name: Box::from("statb"),
+            }),
+            last_activity: Instant::now(),
+            cscl,
+        };
+
+        // At MAX_INBOUND_DISPATCHES, incoming FRAME_DATA must be dropped (not spawned)
+        // and must emit FRAME_BACKPRESSURE.
+        assert!(
+            driver
+                .handle_cscl_frame(
+                    CsclFrame::Data {
+                        ack_req: true,
+                        seq: 1,
+                        payload: Bytes::from_static(b"overload"),
+                    },
+                    &mut session,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        match &session {
+            SessionState::Connected { cscl, .. } => {
+                assert_eq!(cscl.pending_dispatches, MAX_INBOUND_DISPATCHES);
+                assert_eq!(cscl.tx_queue.capacity(), MAX_TX_QUEUE);
+            }
+            _ => unreachable!("expected connected session"),
+        }
+        let bp_wire = ctl_frame_rx
+            .try_recv()
+            .expect("expected FRAME_BACKPRESSURE");
+        let mut dec = CsclStreamDecoder::new(2048);
+        assert!(matches!(
+            dec.push_bytes(&bp_wire).as_slice(),
+            [CsclFrame::Backpressure { .. }]
+        ));
+
+        // Verify tx_queue rejects once full (BoundedVecDeque::capacity == MAX_TX_QUEUE).
+        if let SessionState::Connected { ref mut cscl, .. } = session {
+            cscl.in_flight = Some(InFlightBundle {
+                bundle_id: Id::default(),
+                seq: 0,
+                payload: Bytes::from_static(b"in-flight"),
+                wire_len: 16,
+                sent_at: Instant::now(),
+                retries: 0,
+                peak_buffer: 0,
+                last_progress_milestone: 0,
+                waiting_ack_logged: false,
+            });
+        }
+        let mut ctl_writer = Vec::new();
+        let mut pending_conn = None;
+        let mut pending_disc = None;
+        for _ in 0..MAX_TX_QUEUE {
+            let (tx, rx) = oneshot::channel();
+            assert!(
+                driver
+                    .handle_driver_command(
+                        DriverCommand::ForwardBundle {
+                            bundle_id: Id::default(),
+                            target_callsign: "STATB".into(),
+                            data: Bytes::from_static(b"queued"),
+                            reply: tx,
+                        },
+                        &mut session,
+                        &mut ctl_writer,
+                        &data_frame_tx,
+                        &mut pending_conn,
+                        &mut pending_disc,
+                    )
+                    .await
+            );
+            assert!(matches!(rx.await, Ok(Ok(ForwardBundleResult::Accepted))));
+        }
+
+        let (tx, rx) = oneshot::channel();
+        assert!(
+            driver
+                .handle_driver_command(
+                    DriverCommand::ForwardBundle {
+                        bundle_id: Id::default(),
+                        target_callsign: "STATB".into(),
+                        data: Bytes::from_static(b"overflow"),
+                        reply: tx,
+                    },
+                    &mut session,
+                    &mut ctl_writer,
+                    &data_frame_tx,
+                    &mut pending_conn,
+                    &mut pending_disc,
+                )
+                .await
+        );
+        assert!(matches!(rx.await, Ok(Err(Error::Busy))));
     }
 }
