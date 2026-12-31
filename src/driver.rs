@@ -186,6 +186,7 @@ struct QueuedBundle {
 struct CsclSession {
     peer_mru: Option<u16>,
     hello_sent_at: Option<Instant>,
+    hello_received: bool,
     tx_seq: u8,
     in_flight: Option<InFlightBundle>,
     tx_queue: BoundedVecDeque<QueuedBundle>,
@@ -204,6 +205,7 @@ impl CsclSession {
         Self {
             peer_mru: None,
             hello_sent_at: None,
+            hello_received: false,
             tx_seq: (seed as u8) & 0x7F,
             in_flight: None,
             tx_queue: BoundedVecDeque::new(MAX_TX_QUEUE),
@@ -344,6 +346,15 @@ impl Driver {
             paused: initial_paused,
         };
         tokio::spawn(driver.run())
+    }
+
+    fn static_peer_node_id(&self, callsign: &str) -> Option<NodeId> {
+        let norm = normalize_callsign(callsign);
+        self.config
+            .peers
+            .iter()
+            .find(|p| normalize_callsign(&p.callsign) == norm)
+            .map(PeerEntry::effective_node_id)
     }
 
     fn cache_peer(&mut self, callsign: &str, node_id: Option<NodeId>) -> Option<NodeId> {
@@ -1240,6 +1251,8 @@ impl Driver {
             } => {
                 // Clear 1-entry duplicate cache on valid FRAME_HELLO (Section 5.1 & 5.3).
                 cscl.last_acked_rx_seq = None;
+                let first_hello = !cscl.hello_received;
+                cscl.hello_received = true;
                 if local_mru > 0 {
                     cscl.peer_mru = Some(local_mru);
                     self.update_telemetry(|s| {
@@ -1260,14 +1273,43 @@ impl Driver {
                 );
                 if let Some(eid_str) = node_eid {
                     if let Ok(parsed_nid) = eid_str.parse::<NodeId>() {
-                        *peer_node_id = parsed_nid.clone();
-                        let _ = self.cache_peer(peer_callsign, Some(parsed_nid.clone()));
-                        if !is_disconnecting {
-                            let cla_addr = callsign_to_cla_address(peer_callsign);
-                            let _ = self
-                                .sink
-                                .add_peer(cla_addr, std::slice::from_ref(&parsed_nid))
-                                .await;
+                        if let Some(pinned_nid) = self.static_peer_node_id(peer_callsign) {
+                            if parsed_nid != pinned_nid {
+                                warn!(
+                                    peer = %peer_callsign,
+                                    pinned = %pinned_nid,
+                                    claimed = %parsed_nid,
+                                    "rejecting FRAME_HELLO NodeId mismatch for static peer"
+                                );
+                            }
+                        } else if !first_hello {
+                            if parsed_nid != *peer_node_id {
+                                warn!(
+                                    peer = %peer_callsign,
+                                    current = %peer_node_id,
+                                    claimed = %parsed_nid,
+                                    "rejecting NodeId change in subsequent FRAME_HELLO for active session"
+                                );
+                            }
+                        } else if parsed_nid != *peer_node_id {
+                            if self.config.allow_hello_eid_override {
+                                // Explicit opt-in: bind for this session only without poisoning `self.peers`.
+                                *peer_node_id = parsed_nid.clone();
+                                if !is_disconnecting {
+                                    let cla_addr = callsign_to_cla_address(peer_callsign);
+                                    let _ = self
+                                        .sink
+                                        .add_peer(cla_addr, std::slice::from_ref(&parsed_nid))
+                                        .await;
+                                }
+                            } else {
+                                warn!(
+                                    peer = %peer_callsign,
+                                    expected = %peer_node_id,
+                                    claimed = %parsed_nid,
+                                    "rejecting unverified FRAME_HELLO NodeId mismatch (enable allow_hello_eid_override to opt in)"
+                                );
+                            }
                         }
                     } else {
                         warn!("ignoring invalid Node EID URI in FRAME_HELLO: {eid_str:?}");
@@ -3031,5 +3073,254 @@ mod tests {
                 .await
         );
         assert!(matches!(rx.await, Ok(Err(Error::Busy))));
+    }
+
+    #[tokio::test]
+    async fn test_frame_hello_cannot_overwrite_static_peer_or_spoof_node_id() {
+        struct RecordingSink {
+            added: std::sync::Mutex<Vec<(ClaAddress, Vec<NodeId>)>>,
+        }
+        #[async_trait]
+        impl Sink for RecordingSink {
+            async fn unregister(&self) {}
+            async fn dispatch(
+                &self,
+                _peer: Option<&NodeId>,
+                _peer_addr: Option<&ClaAddress>,
+                _bundle: &mut dyn Receiver<Segment>,
+            ) -> ClaResult<Acceptance> {
+                Ok(Acceptance::Accepted)
+            }
+            async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> ClaResult<bool> {
+                self.added
+                    .lock()
+                    .unwrap()
+                    .push((cla_addr, node_ids.to_vec()));
+                Ok(true)
+            }
+            async fn remove_peer(&self, _cla_addr: &ClaAddress) -> ClaResult<bool> {
+                Ok(true)
+            }
+            async fn transfer_outcome(
+                &self,
+                _bundle: &Id,
+                _outcome: TransferOutcome,
+            ) -> ClaResult<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Arc::new(RecordingSink {
+            added: std::sync::Mutex::new(Vec::new()),
+        });
+        let f4aaa_nid: NodeId = "dtn://f4aaa/".parse().unwrap();
+        let gateway_nid: NodeId = "dtn://gateway/".parse().unwrap();
+
+        let (_tx, rx) = mpsc::channel(8);
+        let (tel_tx, _tel_rx) = watch::channel(MercuryDriverSnapshot::default());
+        let (event_tx, _) = broadcast::channel(16);
+        let (heard_tx, _) = broadcast::channel(16);
+        let config = Config {
+            my_callsign: "F4JXQ".into(),
+            peers: vec![PeerEntry {
+                callsign: "F4AAA".into(),
+                node_id: Some(f4aaa_nid.clone()),
+            }],
+            ..Default::default()
+        };
+        let mut peers = HashMap::new();
+        peers.insert("F4AAA".to_string(), f4aaa_nid.clone());
+
+        let mut driver = Driver {
+            config,
+            local_node_id: Some("dtn://f4jxq/".parse().unwrap()),
+            sink: sink.clone(),
+            tasks: Arc::new(TaskPool::new()),
+            cmd_rx: rx,
+            peers,
+            telemetry_tx: tel_tx,
+            event_tx,
+            heard_tx,
+            last_logged_snr: None,
+            last_logged_ptt: None,
+            paused: false,
+        };
+
+        let (ctl_frame_tx, _ctl_frame_rx) = mpsc::channel(8);
+        let (data_frame_tx, _data_frame_rx) = mpsc::channel(8);
+        let (dispatch_done_tx, _dispatch_done_rx) = mpsc::channel(8);
+
+        let mut session = SessionState::Connected {
+            peer_callsign: "F4AAA".into(),
+            peer_node_id: f4aaa_nid.clone(),
+            last_activity: Instant::now(),
+            cscl: Box::new(CsclSession::new()),
+        };
+
+        // 1. Static peer F4AAA sending spoofed FRAME_HELLO("dtn://gateway/") must be rejected
+        assert!(
+            driver
+                .handle_cscl_frame(
+                    CsclFrame::Hello {
+                        version: CSCL_VERSION,
+                        reply_req: false,
+                        local_mru: 2048,
+                        node_eid: Some("dtn://gateway/".to_string()),
+                    },
+                    &mut session,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+
+        let added = sink.added.lock().unwrap().clone();
+        assert!(
+            !added.iter().any(|(_, nids)| nids.contains(&gateway_nid)),
+            "add_peer must NOT be called with spoofed dtn://gateway/; got {added:?}"
+        );
+        assert_eq!(
+            driver.peers.get("F4AAA"),
+            Some(&f4aaa_nid),
+            "static peer F4AAA NodeId must remain dtn://f4aaa/"
+        );
+        match &session {
+            SessionState::Connected { peer_node_id, .. } => {
+                assert_eq!(peer_node_id, &f4aaa_nid);
+            }
+            _ => panic!("expected connected session"),
+        }
+
+        // 2. Dynamic peer F4BBB sending spoofed FRAME_HELLO("dtn://gateway/") must also be rejected by default
+        let f4bbb_nid: NodeId = "dtn://f4bbb/".parse().unwrap();
+        driver.peers.insert("F4BBB".to_string(), f4bbb_nid.clone());
+        let mut dyn_session = SessionState::Connected {
+            peer_callsign: "F4BBB".into(),
+            peer_node_id: f4bbb_nid.clone(),
+            last_activity: Instant::now(),
+            cscl: Box::new(CsclSession::new()),
+        };
+        assert!(
+            driver
+                .handle_cscl_frame(
+                    CsclFrame::Hello {
+                        version: CSCL_VERSION,
+                        reply_req: false,
+                        local_mru: 2048,
+                        node_eid: Some("dtn://gateway/".to_string()),
+                    },
+                    &mut dyn_session,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        let added = sink.added.lock().unwrap().clone();
+        assert!(
+            !added.iter().any(|(_, nids)| nids.contains(&gateway_nid)),
+            "add_peer must NOT be called with unverified dtn://gateway/ for dynamic peer"
+        );
+        assert_eq!(driver.peers.get("F4BBB"), Some(&f4bbb_nid));
+
+        // 3. Even with allow_hello_eid_override=true:
+        //    - static peer F4AAA still rejects dtn://gateway/
+        //    - dynamic peer F4CCC accepts first HELLO override without poisoning self.peers,
+        //      and rejects any NodeId change on a second HELLO in the same session.
+        driver.config.allow_hello_eid_override = true;
+        let mut static_session2 = SessionState::Connected {
+            peer_callsign: "F4AAA".into(),
+            peer_node_id: f4aaa_nid.clone(),
+            last_activity: Instant::now(),
+            cscl: Box::new(CsclSession::new()),
+        };
+        assert!(
+            driver
+                .handle_cscl_frame(
+                    CsclFrame::Hello {
+                        version: CSCL_VERSION,
+                        reply_req: false,
+                        local_mru: 2048,
+                        node_eid: Some("dtn://gateway/".to_string()),
+                    },
+                    &mut static_session2,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        assert_eq!(driver.peers.get("F4AAA"), Some(&f4aaa_nid));
+        assert!(
+            !sink
+                .added
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, nids)| nids.contains(&gateway_nid))
+        );
+
+        let f4ccc_nid: NodeId = "dtn://f4ccc/".parse().unwrap();
+        let custom_nid: NodeId = "dtn://custom/".parse().unwrap();
+        driver.peers.insert("F4CCC".to_string(), f4ccc_nid.clone());
+        let mut optin_session = SessionState::Connected {
+            peer_callsign: "F4CCC".into(),
+            peer_node_id: f4ccc_nid.clone(),
+            last_activity: Instant::now(),
+            cscl: Box::new(CsclSession::new()),
+        };
+        assert!(
+            driver
+                .handle_cscl_frame(
+                    CsclFrame::Hello {
+                        version: CSCL_VERSION,
+                        reply_req: false,
+                        local_mru: 2048,
+                        node_eid: Some("dtn://custom/".to_string()),
+                    },
+                    &mut optin_session,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        // Session updated, but self.peers NOT poisoned with unverified NodeId
+        assert_eq!(driver.peers.get("F4CCC"), Some(&f4ccc_nid));
+        match &optin_session {
+            SessionState::Connected { peer_node_id, .. } => assert_eq!(peer_node_id, &custom_nid),
+            _ => panic!("expected connected session"),
+        }
+
+        // Second HELLO in the same session cannot switch NodeId
+        assert!(
+            driver
+                .handle_cscl_frame(
+                    CsclFrame::Hello {
+                        version: CSCL_VERSION,
+                        reply_req: false,
+                        local_mru: 2048,
+                        node_eid: Some("dtn://gateway/".to_string()),
+                    },
+                    &mut optin_session,
+                    &ctl_frame_tx,
+                    &data_frame_tx,
+                    &dispatch_done_tx,
+                )
+                .await
+        );
+        match &optin_session {
+            SessionState::Connected { peer_node_id, .. } => assert_eq!(peer_node_id, &custom_nid),
+            _ => panic!("expected connected session"),
+        }
+        assert!(
+            !sink
+                .added
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, nids)| nids.contains(&gateway_nid))
+        );
     }
 }

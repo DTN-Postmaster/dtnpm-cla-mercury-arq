@@ -218,6 +218,15 @@ pub struct Config {
     /// Enable Mercury `MONITOR ON` to passively collect gateway beacons and heard calls (default: true).
     #[cfg_attr(feature = "serde", serde(default = "default_true"))]
     pub monitor_beacons: bool,
+
+    /// Allow dynamic (non-static) peers to advertise a `FRAME_HELLO` `NodeId` differing from
+    /// their callsign-derived `dtn://<callsign>/` identity on the first `HELLO` of a session
+    /// (default: `false`).
+    ///
+    /// Statically configured peers in [`Self::peers`] and subsequent `FRAME_HELLO` frames
+    /// within an active session are never allowed to override `NodeId`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub allow_hello_eid_override: bool,
 }
 
 impl Default for Config {
@@ -235,6 +244,7 @@ impl Default for Config {
             peers: Vec::new(),
             cscl: CsclConfig::default(),
             monitor_beacons: true,
+            allow_hello_eid_override: false,
         }
     }
 }
@@ -349,6 +359,11 @@ mod tests {
         assert_eq!(parsed.peers, expected.peers);
         assert_eq!(parsed.cscl, expected.cscl);
         assert_eq!(parsed.monitor_beacons, expected.monitor_beacons);
+        assert_eq!(
+            parsed.allow_hello_eid_override,
+            expected.allow_hello_eid_override
+        );
+        assert!(!parsed.allow_hello_eid_override);
     }
 
     #[cfg(feature = "cli")]
