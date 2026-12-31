@@ -108,6 +108,14 @@ fn default_true() -> bool {
     true
 }
 
+/// Default maximum number of dynamically learned peer entries retained in memory.
+pub const DEFAULT_MAX_DYNAMIC_PEERS: usize = 256;
+
+#[allow(dead_code)]
+const fn default_max_dynamic_peers() -> usize {
+    DEFAULT_MAX_DYNAMIC_PEERS
+}
+
 pub use dtnpm_cscl::CsclConfig;
 
 /// Configuration entry for a known Mercury peer.
@@ -227,6 +235,11 @@ pub struct Config {
     /// within an active session are never allowed to override `NodeId`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub allow_hello_eid_override: bool,
+
+    /// Maximum number of dynamically learned peers retained in memory with LRU eviction
+    /// (default: 256). Statically configured [`Self::peers`] are never evicted.
+    #[cfg_attr(feature = "serde", serde(default = "default_max_dynamic_peers"))]
+    pub max_dynamic_peers: usize,
 }
 
 impl Default for Config {
@@ -245,6 +258,7 @@ impl Default for Config {
             cscl: CsclConfig::default(),
             monitor_beacons: true,
             allow_hello_eid_override: false,
+            max_dynamic_peers: DEFAULT_MAX_DYNAMIC_PEERS,
         }
     }
 }
@@ -364,6 +378,8 @@ mod tests {
             expected.allow_hello_eid_override
         );
         assert!(!parsed.allow_hello_eid_override);
+        assert_eq!(parsed.max_dynamic_peers, expected.max_dynamic_peers);
+        assert_eq!(parsed.max_dynamic_peers, DEFAULT_MAX_DYNAMIC_PEERS);
     }
 
     #[cfg(feature = "cli")]
