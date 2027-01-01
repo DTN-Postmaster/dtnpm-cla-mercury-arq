@@ -254,6 +254,7 @@ async fn test_mock_mercury_cscl_session_lifecycle_and_dedup() {
         }],
         cscl: CsclConfig::default(),
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -363,6 +364,7 @@ async fn test_forward_verifies_destination_and_dynamic_mru() {
         peers: Vec::new(),
         cscl: CsclConfig::default(),
         monitor_beacons: true,
+        ..Config::default()
     };
     let cla = MercuryCla::new(config);
     cla.on_register(Box::new(MockSink::new()), &[], None).await;
@@ -515,6 +517,7 @@ async fn test_cscl_backpressure_ping_pong_and_keepalive_fail() {
             ..CsclConfig::default()
         },
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -629,6 +632,7 @@ async fn test_cscl_refused_withholds_ack_and_unacked_returns_sent() {
             ..CsclConfig::default()
         },
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -711,6 +715,7 @@ async fn test_wrong_and_connect_timeout_reset_state_and_tcp_drop_cleans_up() {
         peers: Vec::new(),
         cscl: CsclConfig::default(),
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -783,6 +788,7 @@ async fn test_disconnect_times_out_within_five_seconds_on_stalled_tnc() {
         peers: Vec::new(),
         cscl: CsclConfig::default(),
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -892,6 +898,7 @@ async fn test_cscl_rto_retransmission_backpressure_deferral_and_failure() {
             ..CsclConfig::default()
         },
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -1009,6 +1016,7 @@ async fn test_cscl_half_duplex_keepalive_gated_by_ptt_and_buffer() {
             ..CsclConfig::default()
         },
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -1126,6 +1134,7 @@ async fn test_cscl_hello_reply_cooldown_and_invalid_eid_preserves_state() {
             ..CsclConfig::default()
         },
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -1231,6 +1240,7 @@ async fn test_cscl_disconnect_drain_receives_data_and_ack_before_disconnected() 
             ..CsclConfig::default()
         },
         monitor_beacons: true,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -1297,6 +1307,7 @@ async fn test_initial_paused_and_immediate_resume_connects() {
         peers: Vec::new(),
         cscl: CsclConfig::default(),
         monitor_beacons: false,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -1384,6 +1395,7 @@ async fn test_paused_inbound_connected_aborts_on_control_socket_only()
             ..CsclConfig::default()
         },
         monitor_beacons: false,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);
@@ -1455,6 +1467,7 @@ async fn test_on_register_bpa_max_bundle_size_clamps_hello_and_rx_decoder_only()
             ..CsclConfig::default()
         },
         monitor_beacons: false,
+        ..Config::default()
     };
 
     let cla = MercuryCla::new(config);

@@ -8,7 +8,8 @@ pub mod error;
 
 pub use cla::MercuryCla;
 pub use config::{
-    Config, CsclConfig, PeerEntry, is_unidentified_callsign, is_valid_callsign, normalize_callsign,
+    Config, CsclConfig, DEFAULT_MAX_DYNAMIC_PEERS, PeerEntry, is_unidentified_callsign,
+    is_valid_callsign, normalize_callsign,
 };
 pub use cscl::{CsclDecoderStats, CsclFrame, DEFAULT_CSCL_MRU};
 pub use driver::{
